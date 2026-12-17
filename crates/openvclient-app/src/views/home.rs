@@ -157,6 +157,27 @@ fn recent_database_entries(ws: &crate::store::Workspace, keep: impl Fn(uuid::Uui
     out
 }
 
+/// `user@host:port` for a saved connection, shown beside the database name.
+/// Missing pieces are omitted; connections without a host (SQLite, cloud
+/// storage, Docker) yield an empty string.
+fn server_user(p: &openvclient_core::ConnectionProfile) -> String {
+    let (user, host, port) = (p.param("user"), p.param("host"), p.param("port"));
+    if host.is_empty() {
+        return String::new();
+    }
+    let mut s = String::new();
+    if !user.is_empty() {
+        s.push_str(user);
+        s.push('@');
+    }
+    s.push_str(host);
+    if !port.is_empty() {
+        s.push(':');
+        s.push_str(port);
+    }
+    s
+}
+
 /// Open a SQL editor on `database`, connecting first when the connection is
 /// not up yet. Waiting avoids an editor that immediately says "Not connected".
 fn open_sql_on_database(cx: &mut AppCtx, conn: uuid::Uuid, database: Option<String>, text: String) {
@@ -190,8 +211,10 @@ fn recent_databases(ui: &mut egui::Ui, cx: &mut AppCtx) {
         ui.style_mut().interaction.selectable_labels = false;
         for (conn, db) in recent {
             let name = cx.profile_name(conn);
+            let server = cx.store.profile(conn).map(server_user).unwrap_or_default();
             let connected = cx.conns.is_connected(conn);
-            let tip = if connected { format!("{name} · {db}\nOpen a SQL editor on this database") } else { format!("{name} · {db}\nConnect, then open a SQL editor on this database") };
+            let where_ = if server.is_empty() { format!("{name} · {db}") } else { format!("{name} · {server} · {db}") };
+            let tip = if connected { format!("{where_}\nOpen a SQL editor on this database") } else { format!("{where_}\nConnect, then open a SQL editor on this database") };
             let r = ui
                 .horizontal(|ui| {
                     ui.label(RichText::new(String::from(ICON_DATABASE)).size(16.0).color(if connected { t.accent } else { t.muted_fg }));
@@ -199,6 +222,9 @@ fn recent_databases(ui: &mut egui::Ui, cx: &mut AppCtx) {
                     ui.allocate_ui_with_layout(egui::vec2(txt_w, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_width(txt_w);
                         ui.add(egui::Label::new(RichText::new(&db).monospace()).truncate());
+                        if !server.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(format!("  {server}")).small().color(t.muted_fg)).truncate());
+                        }
                     });
                     let hint = if connected { name } else { format!("{name} · click to connect") };
                     ui.add(egui::Label::new(RichText::new(hint).small().color(t.muted_fg)).truncate());
@@ -387,6 +413,24 @@ pub fn star_button(ui: &mut egui::Ui, cx: &mut AppCtx, id: uuid::Uuid) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_user_builds_user_host_port() {
+        let mut p = openvclient_core::ConnectionProfile::new("postgres", "db");
+        p.params.insert("host".into(), "db.example.com".into());
+        p.params.insert("user".into(), "alice".into());
+        p.params.insert("port".into(), "5432".into());
+        assert_eq!(server_user(&p), "alice@db.example.com:5432");
+
+        p.params.remove("port");
+        assert_eq!(server_user(&p), "alice@db.example.com");
+
+        p.params.remove("user");
+        assert_eq!(server_user(&p), "db.example.com");
+
+        p.params.remove("host");
+        assert_eq!(server_user(&p), "");
+    }
 
     #[test]
     fn recent_detail_shows_database_and_skips_duplicate_names() {
