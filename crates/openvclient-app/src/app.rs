@@ -169,7 +169,8 @@ pub struct AppCtx {
     pub closed_tabs: Vec<Cmd>,
     /// Tabs from the last session, offered on Home until restored or dismissed.
     pub restore_offer: Vec<crate::store::SavedTab>,
-    /// Restoring: tabs waiting for their connection to come up.
+    /// Tabs waiting for their connection to come up (session restore and
+    /// Home's recent-database / recent-query shortcuts).
     pub restore_pending: Vec<crate::store::SavedTab>,
 }
 

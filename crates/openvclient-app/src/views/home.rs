@@ -101,6 +101,7 @@ pub fn ui(ui: &mut egui::Ui, cx: &mut AppCtx) {
             card_grid(ui, cx, &profiles, card_w, card_h, gap);
         }
 
+        recent_databases(ui, cx);
         recent_queries(ui, cx);
 
         ui.add_space(theme::space::XL);
@@ -135,6 +136,79 @@ pub fn ui(ui: &mut egui::Ui, cx: &mut AppCtx) {
                 cx.show_shortcuts = true;
             }
         });
+    });
+}
+
+/// Distinct databases from query history, newest first. Entries with no
+/// database (console sessions) and deleted connections are skipped.
+fn recent_database_entries(ws: &crate::store::Workspace, keep: impl Fn(uuid::Uuid) -> bool, limit: usize) -> Vec<(uuid::Uuid, String)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for h in &ws.history {
+        let Some(db) = h.database.as_deref().filter(|d| !d.is_empty()) else { continue };
+        if !keep(h.profile) || !seen.insert((h.profile, db)) {
+            continue;
+        }
+        out.push((h.profile, db.to_string()));
+        if out.len() == limit {
+            break;
+        }
+    }
+    out
+}
+
+/// Open a SQL editor on `database`, connecting first when the connection is
+/// not up yet. Waiting avoids an editor that immediately says "Not connected".
+fn open_sql_on_database(cx: &mut AppCtx, conn: uuid::Uuid, database: Option<String>, text: String) {
+    cx.selected_conn = Some(conn);
+    let tab = crate::store::SavedTab::Sql { conn, database, text };
+    if cx.conns.session(conn).is_some() {
+        cx.cmd(tab.into_cmd());
+    } else {
+        // run_commands opens the tab once the connection comes up.
+        cx.restore_pending.push(tab);
+        if !cx.conns.is_connecting(conn) {
+            cx.cmd(Cmd::Connect(conn));
+        }
+    }
+}
+
+/// The five most recent databases from query history; click to open a SQL
+/// editor there, connecting first if needed.
+fn recent_databases(ui: &mut egui::Ui, cx: &mut AppCtx) {
+    let t = theme::tokens(ui);
+    let recent = recent_database_entries(&cx.store.ws, |id| cx.store.profile(id).is_some(), 5);
+    if recent.is_empty() {
+        return;
+    }
+    ui.add_space(theme::space::LG);
+    section(ui, "RECENT DATABASES", "click to open a SQL editor");
+    let w = ui.available_width().min(1200.0);
+    egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.border)).corner_radius(8).inner_margin(6).show(ui, |ui| {
+        ui.set_width(w - 12.0);
+        for (conn, db) in recent {
+            let name = cx.profile_name(conn);
+            let connected = cx.conns.is_connected(conn);
+            let tip = if connected { format!("{name} · {db}\nOpen a SQL editor on this database") } else { format!("{name} · {db}\nConnect, then open a SQL editor on this database") };
+            let r = ui
+                .horizontal(|ui| {
+                    ui.label(RichText::new(String::from(ICON_DATABASE)).size(16.0).color(if connected { t.accent } else { t.muted_fg }));
+                    let txt_w = (ui.available_width() - 260.0).max(120.0);
+                    ui.allocate_ui_with_layout(egui::vec2(txt_w, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_width(txt_w);
+                        ui.add(egui::Label::new(RichText::new(&db).monospace()).truncate());
+                    });
+                    let hint = if connected { name } else { format!("{name} · click to connect") };
+                    ui.add(egui::Label::new(RichText::new(hint).small().color(t.muted_fg)).truncate());
+                })
+                .response
+                .interact(egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tip);
+            if r.clicked() {
+                open_sql_on_database(cx, conn, Some(db), String::new());
+            }
+        }
     });
 }
 
@@ -177,8 +251,8 @@ fn recent_queries(ui: &mut egui::Ui, cx: &mut AppCtx) {
                 .on_hover_text(tip);
             if r.clicked() {
                 // Reopen in the database the statement actually ran in, not the
-                // connection's default one.
-                cx.cmd(Cmd::NewSql { conn: h.profile, database: h.database.clone(), text: h.sql.clone() });
+                // connection's default one; connect first when needed.
+                open_sql_on_database(cx, h.profile, h.database.clone(), h.sql.clone());
             }
         }
     });
@@ -318,5 +392,31 @@ mod tests {
         assert_eq!(recent_detail("shop · analytics", Some("analytics"), at), "shop · analytics · Nov 7, 09:12");
         assert_eq!(recent_detail("Local", None, at), "Local · Nov 7, 09:12");
         assert_eq!(recent_detail("Local", Some(""), at), "Local · Nov 7, 09:12");
+    }
+
+    #[test]
+    fn recent_database_entries_dedups_limits_and_skips_missing() {
+        let id = uuid::Uuid::new_v4();
+        let gone = uuid::Uuid::new_v4();
+        let mut ws = crate::store::Workspace::default();
+        let mut push = |profile: uuid::Uuid, database: Option<&str>, sql: &str| {
+            ws.history.insert(0, crate::store::HistoryEntry { profile, sql: sql.to_string(), at: "2026-11-07 09:12:03".to_string(), ok: true, database: database.map(str::to_string) });
+        };
+        // Insert oldest first so history stays newest-first.
+        push(id, Some("db5"), "s5");
+        push(id, Some("db4"), "s4");
+        push(id, Some("db3"), "s3");
+        push(id, Some("db2"), "s2");
+        push(id, Some("db1"), "s1");
+        push(id, Some("db1"), "s1 again"); // same database twice
+        push(id, None, "console"); // no database
+        push(id, Some(""), "blank"); // empty database
+        push(gone, Some("deleted"), "gone"); // deleted connection
+
+        let got = recent_database_entries(&ws, |p| p == id, 5);
+        assert_eq!(got.len(), 5);
+        assert_eq!(got[0].1, "db1");
+        assert_eq!(got[4].1, "db5");
+        assert!(got.iter().all(|(profile, _)| *profile == id));
     }
 }
