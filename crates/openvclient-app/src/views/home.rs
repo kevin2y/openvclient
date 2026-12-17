@@ -186,6 +186,8 @@ fn recent_databases(ui: &mut egui::Ui, cx: &mut AppCtx) {
     let w = ui.available_width().min(1200.0);
     egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.border)).corner_radius(8).inner_margin(6).show(ui, |ui| {
         ui.set_width(w - 12.0);
+        // Let the whole row be the button: labels must not grab the pointer.
+        ui.style_mut().interaction.selectable_labels = false;
         for (conn, db) in recent {
             let name = cx.profile_name(conn);
             let connected = cx.conns.is_connected(conn);
@@ -224,6 +226,8 @@ fn recent_queries(ui: &mut egui::Ui, cx: &mut AppCtx) {
     let w = ui.available_width().min(1200.0);
     egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.border)).corner_radius(8).inner_margin(6).show(ui, |ui| {
         ui.set_width(w - 12.0);
+        // Let the whole row be the button: labels must not grab the pointer.
+        ui.style_mut().interaction.selectable_labels = false;
         for h in recent {
             let first = h.sql.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("--")).unwrap_or("").to_string();
             let name = cx.profile_name(h.profile);
