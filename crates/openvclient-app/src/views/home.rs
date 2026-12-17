@@ -153,23 +153,32 @@ fn recent_queries(ui: &mut egui::Ui, cx: &mut AppCtx) {
         for h in recent {
             let first = h.sql.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("--")).unwrap_or("").to_string();
             let name = cx.profile_name(h.profile);
+            let db = h.database.as_deref().filter(|d| !d.is_empty());
+            let detail = recent_detail(&name, db, &h.at);
+            let tip = match db {
+                Some(db) => format!("{}\n\n{name} · {db}", h.sql),
+                None => h.sql.clone(),
+            };
             let r = ui
                 .horizontal(|ui| {
                     let (icon, color) = if h.ok { (ICON_CHECK_CIRCLE, t.accent) } else { (ICON_ERROR, t.destructive) };
                     ui.label(RichText::new(String::from(icon)).color(color));
-                    let txt_w = (ui.available_width() - 260.0).max(120.0);
+                    // Room on the right for "connection · database · time".
+                    let txt_w = (ui.available_width() - 320.0).max(120.0);
                     ui.allocate_ui_with_layout(egui::vec2(txt_w, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.set_width(txt_w);
                         ui.add(egui::Label::new(RichText::new(&first).monospace()).truncate());
                     });
-                    ui.add(egui::Label::new(RichText::new(format!("{name} · {}", short_time(&h.at))).small().color(t.muted_fg)).truncate());
+                    ui.add(egui::Label::new(RichText::new(&detail).small().color(t.muted_fg)).truncate());
                 })
                 .response
                 .interact(egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(&h.sql);
+                .on_hover_text(tip);
             if r.clicked() {
-                cx.cmd(Cmd::NewSql { conn: h.profile, database: None, text: h.sql.clone() });
+                // Reopen in the database the statement actually ran in, not the
+                // connection's default one.
+                cx.cmd(Cmd::NewSql { conn: h.profile, database: h.database.clone(), text: h.sql.clone() });
             }
         }
     });
@@ -178,6 +187,16 @@ fn recent_queries(ui: &mut egui::Ui, cx: &mut AppCtx) {
 /// "2026-11-07 09:12:03" → "Nov 7, 09:12" (falls back to the raw text).
 fn short_time(at: &str) -> String {
     chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%d %H:%M:%S").map(|d| d.format("%b %-d, %H:%M").to_string()).unwrap_or_else(|_| at.to_string())
+}
+
+/// Detail shown beside a recent statement. Connections are often named after
+/// their database, so do not print the same name twice.
+fn recent_detail(name: &str, database: Option<&str>, at: &str) -> String {
+    let time = short_time(at);
+    match database.filter(|db| !db.is_empty()) {
+        Some(db) if name != db && !name.ends_with(&format!(" · {db}")) && !name.ends_with(&format!(" {db}")) => format!("{name} · {db} · {time}"),
+        _ => format!("{name} · {time}"),
+    }
 }
 
 /// Cards in an even grid that reflows with the window width; cards stretch
@@ -284,5 +303,20 @@ pub fn star_button(ui: &mut egui::Ui, cx: &mut AppCtx, id: uuid::Uuid) {
     if r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip).clicked() {
         cx.store.toggle_favorite(id);
         cx.mark_dirty();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_detail_shows_database_and_skips_duplicate_names() {
+        let at = "2026-11-07 09:12:03";
+        assert_eq!(recent_detail("Local", Some("shop"), at), "Local · shop · Nov 7, 09:12");
+        assert_eq!(recent_detail("shop", Some("shop"), at), "shop · Nov 7, 09:12");
+        assert_eq!(recent_detail("shop · analytics", Some("analytics"), at), "shop · analytics · Nov 7, 09:12");
+        assert_eq!(recent_detail("Local", None, at), "Local · Nov 7, 09:12");
+        assert_eq!(recent_detail("Local", Some(""), at), "Local · Nov 7, 09:12");
     }
 }

@@ -144,6 +144,10 @@ pub struct HistoryEntry {
     pub sql: String,
     pub at: String,
     pub ok: bool,
+    /// Database the statement ran against, so reopening it keeps the same
+    /// database instead of falling back to the connection's default one.
+    #[serde(default)]
+    pub database: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -387,13 +391,16 @@ impl Store {
         v
     }
 
-    pub fn push_history(&mut self, profile: Uuid, sql: &str, ok: bool) {
+    /// Record a statement together with the database it ran in. The database
+    /// is part of the identity so the same SQL on two databases stays distinct.
+    pub fn push_history(&mut self, profile: Uuid, database: Option<&str>, sql: &str, ok: bool) {
         let sql = sql.trim();
         if sql.is_empty() {
             return;
         }
-        self.ws.history.retain(|h| !(h.profile == profile && h.sql == sql));
-        self.ws.history.insert(0, HistoryEntry { profile, sql: sql.to_string(), at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(), ok });
+        let database = database.filter(|d| !d.is_empty()).map(str::to_string);
+        self.ws.history.retain(|h| !(h.profile == profile && h.database == database && h.sql == sql));
+        self.ws.history.insert(0, HistoryEntry { profile, sql: sql.to_string(), at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(), ok, database });
         self.ws.history.truncate(500);
     }
 }
@@ -456,5 +463,47 @@ pub mod secrets {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(format!("Keychain delete failed: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_store() -> Store {
+        Store { path: PathBuf::from("unused.json"), ws: Workspace::default(), load_error: None }
+    }
+
+    #[test]
+    fn push_history_records_database_and_dedups_per_database() {
+        let id = Uuid::new_v4();
+        let mut store = empty_store();
+        store.push_history(id, Some("staging"), "SELECT 1", true);
+        store.push_history(id, Some("prod"), "SELECT 1", true);
+        // Same SQL against two databases stays as two distinct entries.
+        assert_eq!(store.ws.history.len(), 2);
+        assert_eq!(store.ws.history[0].database.as_deref(), Some("prod"));
+        assert_eq!(store.ws.history[1].database.as_deref(), Some("staging"));
+
+        // Re-running in one database replaces only that database's entry.
+        store.push_history(id, Some("staging"), "SELECT 2", false);
+        store.push_history(id, Some("staging"), "SELECT 2", true);
+        assert_eq!(store.ws.history.len(), 3);
+        assert_eq!(store.ws.history[0].sql, "SELECT 2");
+        assert_eq!(store.ws.history[0].database.as_deref(), Some("staging"));
+        assert!(store.ws.history[0].ok);
+
+        // Console without a selected database still records a history entry.
+        store.push_history(id, None, "SELECT 3", true);
+        assert_eq!(store.ws.history[0].database, None);
+    }
+
+    #[test]
+    fn old_history_without_database_still_loads() {
+        let json = r#"{"history":[{"profile":"00000000-0000-0000-0000-000000000001","sql":"SELECT 1","at":"2026-11-07 09:12:03","ok":true}]}"#;
+        let ws: Workspace = serde_json::from_str(json).expect("old workspace should still load");
+        assert_eq!(ws.history.len(), 1);
+        assert_eq!(ws.history[0].sql, "SELECT 1");
+        assert_eq!(ws.history[0].database, None);
     }
 }

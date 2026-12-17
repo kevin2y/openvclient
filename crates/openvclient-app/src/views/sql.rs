@@ -351,7 +351,7 @@ impl SqlTab {
                 self.in_tx = false;
             }
             for r in &res {
-                cx.store.push_history(self.conn, &r.sql, r.outcome.is_ok());
+                cx.store.push_history(self.conn, self.database.as_deref(), &r.sql, r.outcome.is_ok());
             }
             cx.mark_dirty();
             let ddl = res.iter().any(|r| r.outcome.is_ok() && matches!(leading_keyword(&r.sql).as_str(), "CREATE" | "DROP" | "ALTER" | "RENAME"));
