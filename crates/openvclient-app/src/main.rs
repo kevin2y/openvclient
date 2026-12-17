@@ -91,7 +91,9 @@ fn main() -> eframe::Result<()> {
             .with_title("OpenVClient")
             .with_inner_size(DEFAULT_WINDOW)
             .with_min_inner_size(MIN_WINDOW)
-            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon/openvclient-256.png")).unwrap_or_default()),
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon/openvclient-256.png")).unwrap_or_default())
+            // No OS title bar: the app draws its own draggable top bar with window buttons (see `top_bar`).
+            .with_decorations(false),
         // Windows cascades new windows (e.g. y=156 on a 1050 px screen), which
         // pushes the bottom of a 900 px window under the taskbar. Centre the
         // first window; afterwards eframe restores the saved position.

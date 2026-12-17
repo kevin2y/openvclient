@@ -993,6 +993,20 @@ impl OpenvApp {
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("topbar").exact_size(40.0).show(ui, |ui| {
+            let bar_rect = ui.max_rect();
+
+            // With OS decorations off, this whole bar is the window's title bar:
+            // drag it to move the window, double-click to toggle maximize. The
+            // widgets added below are on top and keep their own click behaviour.
+            let drag = ui.interact(bar_rect, ui.scope_id().with("titlebar_drag"), egui::Sense::click_and_drag());
+            if drag.drag_started_by(egui::PointerButton::Primary) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if drag.double_clicked() {
+                let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            }
+
             // Indeterminate progress strip once anything has run for 300 ms.
             let slow = self.cx.bg.running().iter().any(|t| t.started.elapsed() > Duration::from_millis(300)) || self.cx.conns.any_connecting();
             if slow {
@@ -1023,7 +1037,34 @@ impl OpenvApp {
                     self.cx.palette.open();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_space(theme::space::XS);
+                    // Frameless window controls for the borderless window. In a
+                    // right_to_left layout the first widget is rightmost, so add
+                    // close → maximize → minimize to show [min][max][close].
+                    ui.scope(|ui| {
+                        ui.visuals_mut().button_frame = false;
+                        ui.spacing_mut().button_padding = egui::vec2(7.0, 7.0);
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let fg = theme::muted(ui);
+                        let icon = |i: egui_material_icons::MaterialIcon| RichText::new(String::from(i)).size(16.0).color(fg);
+                        let btn = |ui: &mut egui::Ui, i| ui.add(egui::Button::new(icon(i)).min_size(egui::vec2(30.0, 40.0)));
+
+                        // Close (rightmost).
+                        if btn(ui, ICON_CLOSE).on_hover_text("Close").clicked() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        // Maximize / restore (middle). Material Symbols: CROP_SQUARE
+                        // is the single square, FILTER_NONE the overlapping squares.
+                        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                        let (mi, tip, set_to) = if maximized { (ICON_FILTER_NONE, "Restore", false) } else { (ICON_CROP_SQUARE, "Maximize", true) };
+                        if btn(ui, mi).on_hover_text(tip).clicked() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(set_to));
+                        }
+                        // Minimize (leftmost of the three).
+                        if btn(ui, ICON_MINIMIZE).on_hover_text("Minimize").clicked() {
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+                    });
+                    ui.add_space(theme::space::SM);
                     if ui.button(String::from(ICON_SETTINGS)).on_hover_text("Settings").clicked() {
                         self.cx.show_settings = !self.cx.show_settings;
                     }
