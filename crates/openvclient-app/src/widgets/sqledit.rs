@@ -57,6 +57,11 @@ pub struct EditorState {
     /// Request focus on next frame (after opening the tab).
     pub focus: bool,
     accept_next: bool,
+    /// User selection as character indices, captured while the editor is
+    /// focused. egui collapses the selection to a caret whenever the widget
+    /// loses focus (e.g. clicking a toolbar Run button), so we keep our own
+    /// copy and repaint the highlight while unfocused.
+    held_selection: Option<(usize, usize)>,
 }
 
 pub struct EditorOutput {
@@ -323,6 +328,21 @@ pub fn sql_editor(ui: &mut egui::Ui, id: egui::Id, text: &mut String, dialect: D
         .lock_focus(true)
         .layouter(&mut layouter)
         .show(ui);
+
+    // egui collapses a TextEdit selection to a caret at the start of every
+    // show() (builder.rs), and only restores it from input events while the
+    // widget is focused. Clicking a toolbar button (Run selection, Format, …)
+    // blurs the editor, so the selection vanishes along with its highlight.
+    // Track the user's selection ourselves and repaint it while unfocused.
+    let has_focus = out.response.has_focus();
+    if has_focus {
+        // Capture the live selection (character indices) each focused frame.
+        st.held_selection = out.cursor_range.and_then(|r| {
+            let (a, b) = (r.primary.index.0.min(r.secondary.index.0), r.primary.index.0.max(r.secondary.index.0));
+            (a != b).then_some((a, b))
+        });
+    }
+
     {
         let tk = crate::theme::tokens(ui);
         let painter = ui.painter_at(out.response.rect);
@@ -341,6 +361,21 @@ pub fn sql_editor(ui: &mut egui::Ui, id: egui::Id, text: &mut String, dialect: D
         }
         painter.vline(out.response.rect.left() + gutter - 3.0, out.response.rect.y_range(), egui::Stroke::new(1.0, tk.border.gamma_multiply(0.6)));
     }
+
+    // While unfocused, egui paints no selection. Re-paint the text with our
+    // held selection so the user can still see which script was just run.
+    if !has_focus
+        && let Some((a, b)) = st.held_selection
+        && a < b
+        && b <= text.chars().count()
+    {
+        let mut galley = out.galley.clone();
+        let range = CCursorRange::two(CCursor::new(a), CCursor::new(b));
+        egui::text_selection::visuals::paint_text_selection(&mut galley, ui.visuals(), &range, None);
+        let painter = ui.painter_at(out.response.rect);
+        painter.galley(out.galley_pos - egui::vec2(out.galley.rect.left(), 0.0), galley, ui.visuals().text_color());
+    }
+
     if st.focus {
         out.response.request_focus();
         st.focus = false;
@@ -488,5 +523,102 @@ mod tests {
         h.event(egui::Event::Text("x".into()));
         h.run();
         assert_eq!(h.state().text, "'x'");
+    }
+
+    /// The editor keeps its own copy of the selection so it can stay visible
+    /// after the widget blurs (egui collapses the selection on focus loss).
+    /// Verify the selection is captured while focused and survives blur.
+    #[test]
+    fn selection_survives_focus_loss() {
+        use egui_kittest::Harness;
+        struct S {
+            text: String,
+            st: EditorState,
+            focus: bool,
+        }
+        let mut h = Harness::builder().with_accessibility_check(false).build_ui_state(
+            |ui, s: &mut S| {
+                // Drive focus from shared state so we can blur deterministically.
+                let mut st = EditorState { focus: s.focus, ..std::mem::take(&mut s.st) };
+                sql_editor(ui, egui::Id::unique("sel_ed"), &mut s.text, Dialect::Postgres, None, &mut st, 14.0);
+                s.st = st;
+                if !s.focus {
+                    // Blur the editor: simulate another widget taking focus.
+                    ui.ctx().memory_mut(|m| m.surrender_focus(egui::Id::unique("sel_ed")));
+                }
+            },
+            S { text: "select 1".into(), st: EditorState::default(), focus: true },
+        );
+        crate::theme::install(&h.ctx);
+        h.run();
+
+        // Select the whole line with Shift+Home, while focused.
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Home);
+        h.run();
+        assert_eq!(h.state().st.held_selection, Some((0, 8)), "selection should be captured while focused");
+
+        // Now blur: the held selection must remain so we can repaint it.
+        h.state_mut().focus = false;
+        h.run();
+        assert_eq!(h.state().st.held_selection, Some((0, 8)), "selection must survive focus loss");
+    }
+
+    /// Visual check: after blur, the held selection must still be painted.
+    /// Compare the same text region with and without a held selection.
+    #[test]
+    fn selection_highlight_visible_after_blur() {
+        use egui_kittest::Harness;
+        struct S {
+            text: String,
+            st: EditorState,
+            focus: bool,
+        }
+        let mut h = Harness::builder().with_size(egui::vec2(420.0, 120.0)).with_accessibility_check(false).build_ui_state(
+            |ui, s: &mut S| {
+                let mut st = EditorState { focus: s.focus, ..std::mem::take(&mut s.st) };
+                sql_editor(ui, egui::Id::unique("vis_ed"), &mut s.text, Dialect::Postgres, None, &mut st, 16.0);
+                s.st = st;
+                if !s.focus {
+                    ui.ctx().memory_mut(|m| m.surrender_focus(egui::Id::unique("vis_ed")));
+                }
+            },
+            S { text: "select 1".into(), st: EditorState::default(), focus: true },
+        );
+        crate::theme::install(&h.ctx);
+        h.run();
+        // Focused + select whole line.
+        h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::Home);
+        h.run();
+        // Blur: held selection retained, editor now unfocused.
+        h.state_mut().focus = false;
+        h.run();
+        for _ in 0..2 {
+            h.step();
+        }
+        let with = h.render().expect("render with highlight");
+
+        // Drop the held selection; repaint the same unfocused editor.
+        h.state_mut().st.held_selection = None;
+        h.run();
+        for _ in 0..2 {
+            h.step();
+        }
+        let without = h.render().expect("render without highlight");
+
+        // Count pixels that differ in the editor region: a visible highlight
+        // must change a meaningful number of pixels.
+        let (w, ht) = (with.width(), with.height());
+        let mut diff = 0usize;
+        for y in 0..ht {
+            for x in 0..w {
+                let a = with.get_pixel(x, y);
+                let b = without.get_pixel(x, y);
+                if a.0 != b.0 {
+                    diff += 1;
+                }
+            }
+        }
+        eprintln!("HIGHLIGHT PIXEL DIFF: {diff}");
+        assert!(diff > 100, "selection highlight should stay visible after blur (diff={diff})");
     }
 }
