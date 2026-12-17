@@ -13,7 +13,9 @@ use futures::TryStreamExt;
 use openvclient_core::explain::{ExplainResult, PlanNode};
 use openvclient_core::sql::*;
 use openvclient_core::sqltext::{Dialect, leading_keyword, split_statements};
-use openvclient_core::{Category, ColumnMeta, ConnectParams, Driver, DriverInfo, Error, ErrorKind, FieldKind, FieldSpec, Result, ResultSet, ServerInfo, ServiceSession, SessionHandle, Value};
+use openvclient_core::{
+    Category, ColumnMeta, ConnectParams, Driver, DriverInfo, Error, ErrorKind, FieldKind, FieldSpec, Result, ResultSet, ServerInfo, ServiceSession, SessionHandle, Value, is_numeric_type,
+};
 use parking_lot::Mutex;
 use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, QueryItem};
 use tokio::net::TcpStream;
@@ -246,6 +248,31 @@ pub(crate) fn to_value(d: &ColumnData<'static>) -> Value {
     }
 }
 
+/// TDS column metadata only carries the base type name (`varchar`, `decimal`),
+/// not its length/precision. Ask the server for the full declared type of
+/// every output column so the grid header can show e.g. `varchar(40)`.
+/// Parameterized (never interpolated) and best-effort: any failure just leaves
+/// the base names in place.
+async fn describe_types(c: &mut Conn, sql: &str) -> Vec<(String, String)> {
+    let q = "SELECT name, system_type_name FROM sys.dm_exec_describe_first_result_set(@P1, NULL, 0) WHERE error_type IS NULL ORDER BY column_ordinal";
+    let Ok(stream) = c.query(q, &[&sql]).await else { return Vec::new() };
+    let Ok(rows) = stream.into_first_result().await else { return Vec::new() };
+    rows.iter().map(|r| (r.get::<&str, _>("name").unwrap_or_default().to_owned(), r.get::<&str, _>("system_type_name").unwrap_or_default().to_owned())).filter(|(_, ty)| !ty.is_empty()).collect()
+}
+
+/// Overlay described full type names onto base column metadata, pairing by
+/// ordinal (`dm_exec_describe_first_result_set` returns columns in result order).
+/// A shorter description leaves the remaining columns' base names intact.
+/// Pure so it is unit-testable without a live server.
+fn overlay_types(cols: &mut [ColumnMeta], described: &[(String, String)]) {
+    for (col, (_, ty)) in cols.iter_mut().zip(described.iter()) {
+        if !ty.is_empty() {
+            col.type_name = ty.clone();
+            col.numeric = is_numeric_type(ty);
+        }
+    }
+}
+
 /// Run one batch, keeping the first result set (up to `max` rows) and the
 /// total row count of DML statements.
 pub(crate) async fn run_batch(c: &mut Conn, sql: &str, max: usize) -> Result<StatementOutcome> {
@@ -254,6 +281,9 @@ pub(crate) async fn run_batch(c: &mut Conn, sql: &str, max: usize) -> Result<Sta
         let r = c.execute(sql, &[]).await.map_err(ms_err)?;
         return Ok(StatementOutcome::Affected(r.total()));
     }
+    // Describe before running so the query's temp tables / session state are
+    // unchanged. Best-effort: a failed describe keeps the base type names.
+    let described = describe_types(c, sql).await;
     let mut stream = c.simple_query(sql).await.map_err(ms_err)?;
     let mut set: Option<ResultSet> = None;
     let mut first_index = None;
@@ -262,7 +292,9 @@ pub(crate) async fn run_batch(c: &mut Conn, sql: &str, max: usize) -> Result<Sta
             QueryItem::Metadata(m) => {
                 if set.is_none() {
                     first_index = Some(m.result_index());
-                    set = Some(ResultSet::new(m.columns().iter().map(|c| ColumnMeta::new(c.name(), type_name(c))).collect()));
+                    let mut cols: Vec<ColumnMeta> = m.columns().iter().map(|c| ColumnMeta::new(c.name(), type_name(c))).collect();
+                    overlay_types(&mut cols, &described);
+                    set = Some(ResultSet::new(cols));
                 } else if let Some(s) = &mut set {
                     // Further result sets (procedures) are not shown.
                     s.truncated = true;
@@ -1011,5 +1043,29 @@ mod readonly_tests {
         assert_eq!(super::writes("SELECT * INTO copy FROM t").as_deref(), Some("INTO"));
         assert_eq!(super::writes("WITH c AS (SELECT 1 a) DELETE FROM t").as_deref(), Some("DELETE"));
         assert_eq!(super::writes("exec sp_who").as_deref(), Some("EXEC"));
+    }
+}
+
+#[cfg(test)]
+mod type_tests {
+    use openvclient_core::ColumnMeta;
+
+    #[test]
+    fn overlay_adds_length_and_precision() {
+        let mut cols = vec![ColumnMeta::new("name", "varchar"), ColumnMeta::new("score", "decimal"), ColumnMeta::new("id", "int")];
+        let described = vec![("name".into(), "varchar(40)".into()), ("score".into(), "decimal(6,2)".into()), ("id".into(), "int".into())];
+        super::overlay_types(&mut cols, &described);
+        assert_eq!(cols[0].type_name, "varchar(40)");
+        assert_eq!(cols[1].type_name, "decimal(6,2)");
+        assert_eq!(cols[2].type_name, "int");
+    }
+
+    #[test]
+    fn overlay_keeps_base_when_description_shorter() {
+        // A failed / partial describe must not wipe out other columns' types.
+        let mut cols = vec![ColumnMeta::new("a", "varchar"), ColumnMeta::new("b", "nvarchar")];
+        super::overlay_types(&mut cols, &[("a".into(), "varchar(10)".into())]);
+        assert_eq!(cols[0].type_name, "varchar(10)");
+        assert_eq!(cols[1].type_name, "nvarchar");
     }
 }
