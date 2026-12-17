@@ -243,6 +243,12 @@ fn visuals(t: Tokens, dark: bool) -> Visuals {
     v.selection.bg_fill = t.selection;
     // Visible focus ring on every focused control.
     v.selection.stroke = Stroke::new(1.5, t.ring);
+    // Draw the caret at its real position inside an IME composition instead of
+    // pinning it at the end. egui defaults this to `true` on Windows (to work
+    // around a winit bug with Korean IMEs), which makes the caret appear stuck
+    // after the last pinyin letter (e.g. "abc") when moving it with the arrow
+    // keys. The new visuals follow the active range reported by Chinese IMEs.
+    v.ime_composition.legacy_visuals = false;
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
         w.corner_radius = r;
     }
