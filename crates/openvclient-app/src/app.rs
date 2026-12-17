@@ -2482,4 +2482,38 @@ mod walkthrough {
         drop(h);
         rt.shutdown_timeout(Duration::from_secs(1));
     }
+
+    /// Regression: pressing Enter on a completion popup must insert the
+    /// suggestion. The sidebar used to consume Enter unconditionally even with
+    /// its filter dropdown closed, stealing the key before the SQL editor saw
+    /// it. Drive the whole app so widget draw order is exercised.
+    #[test]
+    fn sql_completion_enter_accepts() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let handle = rt.handle().clone();
+        let mut h = Harness::builder().with_size(egui::vec2(1440.0, 900.0)).with_max_steps(64).with_accessibility_check(false).build_eframe(move |cc| {
+            theme::install(&cc.egui_ctx);
+            OpenvApp::new(&cc.egui_ctx, handle, crate::registry())
+        });
+        h.run_ok();
+        h.state_mut().cx.cmd(Cmd::NewSql { conn: Uuid::new_v4(), database: None, text: String::new() });
+        h.run();
+        // Let the tab settle and the editor take focus before typing.
+        for _ in 0..3 {
+            h.step();
+        }
+        for ch in "sel".chars() {
+            h.event(egui::Event::Text(ch.to_string()));
+            h.step();
+        }
+        h.run();
+        assert_eq!(sql_text(&h).as_deref(), Some("sel"));
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(sql_text(&h).as_deref(), Some("SELECT"));
+    }
+
+    fn sql_text(h: &Harness<'_, OpenvApp>) -> Option<String> {
+        h.state().tree.tiles.iter().find_map(|(_, tile)| if let Tile::Pane(Tab { kind: TabKind::Sql(t), .. }) = tile { Some(t.reopen_parts().1) } else { None })
+    }
 }

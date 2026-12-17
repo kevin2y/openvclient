@@ -475,16 +475,31 @@ pub fn ui(ui: &mut egui::Ui, cx: &mut AppCtx) {
     }
     ui.add_space(theme::space::XS);
 
-    // Arrow keys / Enter / Esc navigate the drop-down while it is open.
-    let (down, up, enter, esc) = ui.input_mut(|i| {
-        (
-            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
-            i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
-            i.consume_key(egui::Modifiers::NONE, Key::Enter),
-            i.consume_key(egui::Modifiers::NONE, Key::Escape),
-        )
-    });
-    if cx.sidebar.results_open {
+    // Floating result list anchored under the filter box. This is the ONLY
+    // place the filter applies: the tree below keeps rendering unchanged, so
+    // typing never hides, collapses or re-orders any tree row.
+    let filter = cx.sidebar.filter.clone();
+    let dropdown_open = cx.sidebar.results_open && !filter.is_empty();
+
+    // Arrow keys / Enter / Esc navigate the drop-down, but only while it is
+    // actually open. These must NOT be consumed otherwise: the sidebar is
+    // drawn before the main pane every frame, and egui's consume_key removes
+    // the event from the whole frame's input, so an unconditional consume
+    // steals Enter/Arrows/Esc from other widgets (e.g. accepting a SQL editor
+    // completion with Enter, or moving its selection with the arrow keys).
+    let (down, up, enter, esc) = if dropdown_open {
+        ui.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, Key::Escape),
+            )
+        })
+    } else {
+        (false, false, false, false)
+    };
+    if dropdown_open {
         if down {
             cx.sidebar.results_selected += 1;
         }
@@ -497,13 +512,6 @@ pub fn ui(ui: &mut egui::Ui, cx: &mut AppCtx) {
         if down || up || esc {
             ui.ctx().request_repaint();
         }
-    }
-
-    // Floating result list anchored under the filter box. This is the ONLY
-    // place the filter applies: the tree below keeps rendering unchanged, so
-    // typing never hides, collapses or re-orders any tree row.
-    let filter = cx.sidebar.filter.clone();
-    if cx.sidebar.results_open && !filter.is_empty() {
         if let Some(hit) = filter_dropdown(ui, cx, filter_rect, &filter, enter) {
             cx.sidebar.choose_result(hit.conn, hit.kind, hit.label, hit.database);
             ui.ctx().request_repaint();
