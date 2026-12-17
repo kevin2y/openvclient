@@ -175,7 +175,12 @@ pub fn show(ctx: &egui::Context, cx: &mut AppCtx, tabs: &[(u64, String)]) {
     }
     let mut chosen = enter.then_some(p.selected);
     let mut close = esc;
-    let resp = egui::Modal::new(egui::Id::unique("palette")).show(ctx, |ui| {
+    // A plain Modal is anchored at CENTER_CENTER, so when the result list grows
+    // or shrinks the whole window resizes around its centre and the search box
+    // jumps up and down. Anchor the top edge instead: only the bottom moves.
+    let palette_id = egui::Id::unique("palette");
+    let top_gap = (ctx.content_rect().height() * 0.12).clamp(64.0, 150.0);
+    let resp = egui::Modal::new(palette_id).area(egui::Modal::default_area(palette_id).anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_gap))).show(ctx, |ui| {
         ui.set_width(620.0);
         let t = theme::tokens(ui);
         let r =
