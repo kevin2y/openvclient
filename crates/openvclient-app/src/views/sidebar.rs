@@ -1227,6 +1227,11 @@ fn object_menu(ui: &mut egui::Ui, cx: &mut AppCtx, id: Uuid, n: &TreeNode) {
     let caps = s.capabilities();
     let d = s.dialect();
     let qualified = d.qualified(n.path.schema.as_deref().or(if d == openvclient_core::sqltext::Dialect::MySql { n.path.database.as_deref() } else { None }), n.path.name.as_deref().unwrap_or(""));
+    // Opening a SQL editor is the primary action on a database: keep it first.
+    if n.kind == ObjectKind::Database && ui.button(ico(ICON_CODE, "New SQL editor")).clicked() {
+        cx.cmd(Cmd::NewSql { conn: id, database: n.path.database.clone(), text: String::new() });
+        ui.close();
+    }
     if n.kind.has_rows() {
         if ui.button(ico(ICON_TABLE_ROWS, "Open data")).clicked() {
             cx.cmd(Cmd::OpenTable { conn: id, kind: n.kind, path: n.path.clone() });
@@ -1256,10 +1261,6 @@ fn object_menu(ui: &mut egui::Ui, cx: &mut AppCtx, id: Uuid, n: &TreeNode) {
                     cx.cmd(Cmd::OpenCompare { conn: id, database: n.path.database.clone(), schema: n.label.clone() });
                     ui.close();
                 }
-            }
-            if ui.button(ico(ICON_CODE, "New SQL editor")).clicked() {
-                cx.cmd(Cmd::NewSql { conn: id, database: n.path.database.clone(), text: String::new() });
-                ui.close();
             }
             if caps.create_schema && ui.button(ico(ICON_ADD, "New schema…")).clicked() {
                 cx.dialog = Some(Dialog::create_schema(id, n.path.database.clone()));
