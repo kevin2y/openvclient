@@ -327,6 +327,50 @@ fn install_fonts(ctx: &egui::Context) {
     defs.families.entry(FontFamily::Monospace).or_default().insert(0, "jbmono".into());
     // Plex lacks ⌘ ⇧ ⌃ ▲ ▼; JetBrains Mono has them.
     defs.families.entry(FontFamily::Proportional).or_default().insert(1, "jbmono".into());
+
+    // Extra fonts are opt-in: every .ttf/.otf in assets/fonts/ is loaded at
+    // runtime and appended as a fallback, so a large CJK font is not baked
+    // into the binary. Look beside the installed exe and in the crate assets
+    // for `cargo run`; without any extra files the app is unchanged.
+    let relative = std::path::Path::new("assets").join("fonts");
+    let installed = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join(&relative)));
+    let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(&relative);
+    let mut extras: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for dir in installed.into_iter().chain(std::iter::once(dev)) {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_font = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf"));
+            if !is_font {
+                continue;
+            }
+            // These two are already embedded above; don't load them twice.
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+            if stem == "IBMPlexSans" || stem == "JetBrainsMono" {
+                continue;
+            }
+            if extras.iter().any(|(name, _)| name == &stem) {
+                continue;
+            }
+            extras.push((stem, path));
+        }
+    }
+    extras.sort_by(|a, b| a.0.cmp(&b.0));
+    for (stem, path) in extras {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let key = format!("extra-{stem}");
+                defs.font_data.insert(key.clone(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+                // Appended last so Latin keeps Plex / JetBrains Mono; CJK
+                // database names, table names and SQL text resolve here.
+                for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                    defs.families.entry(family).or_default().push(key.clone());
+                }
+                tracing::info!(target: "openvclient", "loaded extra font {stem} from {}", path.display());
+            }
+            Err(err) => tracing::warn!(target: "openvclient", "could not read font {}: {err}", path.display()),
+        }
+    }
     ctx.set_fonts(defs);
     // Added after set_fonts, which would otherwise replace it.
     egui_material_icons::initialize(ctx);
