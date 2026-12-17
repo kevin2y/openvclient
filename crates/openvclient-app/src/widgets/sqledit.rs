@@ -77,6 +77,44 @@ fn char_to_byte(s: &str, ci: usize) -> usize {
     s.char_indices().nth(ci).map(|(b, _)| b).unwrap_or(s.len())
 }
 
+/// Text edit produced by typing a single quote, with the new caret position
+/// as a character index.
+#[derive(Debug, PartialEq)]
+struct QuoteEdit {
+    text: String,
+    caret: usize,
+}
+
+/// Compute the result of typing `'` over `[start, end)` (character indices).
+/// `start == end` means a caret; a non-empty range means a selection to wrap.
+fn auto_close_quote(text: &str, start: usize, end: usize) -> Option<QuoteEdit> {
+    let chars: Vec<char> = text.chars().collect();
+    if start > end || end > chars.len() {
+        return None;
+    }
+    if start != end {
+        // Wrap the selection: 'selected', caret before the closing quote.
+        let mut out: String = chars[..start].iter().collect();
+        out.push('\'');
+        out.extend(chars[start..end].iter());
+        let caret = out.chars().count();
+        out.push('\'');
+        out.extend(chars[end..].iter());
+        return Some(QuoteEdit { text: out, caret });
+    }
+    // If a closing quote is already to the right, type over it instead of
+    // inserting another pair (avoids `'''` when the caret sits inside a pair).
+    if chars.get(start) == Some(&'\'') {
+        return Some(QuoteEdit { text: text.to_owned(), caret: start + 1 });
+    }
+    let mut out: String = chars[..start].iter().collect();
+    out.push('\'');
+    let caret = out.chars().count();
+    out.push('\'');
+    out.extend(chars[start..].iter());
+    Some(QuoteEdit { text: out, caret })
+}
+
 fn highlight(dialect: Dialect, text: &str, font: FontId, dark: bool) -> LayoutJob {
     let c = theme::syntax(dark);
     let mut job = LayoutJob::default();
@@ -244,6 +282,31 @@ pub fn sql_editor(ui: &mut egui::Ui, id: egui::Id, text: &mut String, dialect: D
         }
     }
 
+    // Auto-close a typed single quote: insert `''` and leave the caret between
+    // the pair. egui delivers typed characters as Event::Text, which TextEdit
+    // would insert verbatim, so consume the lone quote here and apply our own
+    // edit instead. Read the caret/selection from TextEdit's persisted state.
+    if focused {
+        let quote_input = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(t) if t == "'")));
+        if quote_input
+            && let Some(state) = egui::TextEdit::load_state(ui.ctx(), id)
+            && let Some(range) = state.cursor.char_range()
+        {
+            let [lo, hi] = range.sorted_cursors();
+            let (start, end) = (lo.index.0, hi.index.0);
+            if let Some(edit) = auto_close_quote(text, start, end) {
+                *text = edit.text;
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                    state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(edit.caret))));
+                    state.store(ui.ctx(), id);
+                }
+                // Drop the consumed quote event so TextEdit doesn't insert it too.
+                ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t == "'")));
+                st.completion = None;
+            }
+        }
+    }
+
     // Line-number gutter: reserve a left margin wide enough for the largest
     // line number, then paint the numbers beside each logical line.
     let lines = text.lines().count().max(1) + usize::from(text.ends_with('\n'));
@@ -382,5 +445,48 @@ mod tests {
         cat.columns.insert("orders".into(), vec!["id".into(), "total".into()]);
         let items = build_items(Dialect::Postgres, Some(&cat), "select o.t from orders o", "t", Some("o"));
         assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), vec!["total"]);
+    }
+
+    #[test]
+    fn auto_quote_inserts_pair_with_caret_inside() {
+        assert_eq!(auto_close_quote("where name = ", 13, 13), Some(QuoteEdit { text: "where name = ''".into(), caret: 14 }));
+    }
+
+    #[test]
+    fn auto_quote_types_over_existing_closing_quote() {
+        // Caret between the pair: a typed quote steps over the closing one.
+        assert_eq!(auto_close_quote("where name = ''", 14, 14), Some(QuoteEdit { text: "where name = ''".into(), caret: 15 }));
+    }
+
+    #[test]
+    fn auto_quote_wraps_selection() {
+        assert_eq!(auto_close_quote("select abc from t", 7, 10), Some(QuoteEdit { text: "select 'abc' from t".into(), caret: 11 }));
+    }
+
+    /// End-to-end: typing `'` through the real widget inserts `''` and leaves
+    /// the caret between them (verified by the next typed char landing inside).
+    #[test]
+    fn typing_quote_places_caret_between_pair() {
+        use egui_kittest::Harness;
+        struct S {
+            text: String,
+            st: EditorState,
+        }
+        let st = EditorState { focus: true, ..Default::default() };
+        let mut h = Harness::builder().with_accessibility_check(false).build_ui_state(
+            |ui, s: &mut S| {
+                sql_editor(ui, egui::Id::unique("quote_ed"), &mut s.text, Dialect::Postgres, None, &mut s.st, 14.0);
+            },
+            S { text: String::new(), st },
+        );
+        crate::theme::install(&h.ctx);
+        h.run();
+        h.event(egui::Event::Text("'".into()));
+        h.run();
+        assert_eq!(h.state().text, "''");
+        // Typing 'x' now should land between the quotes, not after them.
+        h.event(egui::Event::Text("x".into()));
+        h.run();
+        assert_eq!(h.state().text, "'x'");
     }
 }
