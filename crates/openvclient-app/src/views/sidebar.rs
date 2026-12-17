@@ -1,15 +1,16 @@
 //! Connection tree: folders → connections → engine objects, loaded lazily.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
-use egui::{RichText, Sense};
+use egui::{Key, RichText, Sense};
 use egui_material_icons::icons::*;
 use openvclient_core::kv::KvDatabase;
-use openvclient_core::sql::{FolderKind, ObjPath, ObjectKind, TreeNode};
+use openvclient_core::sql::{Catalog, FolderKind, ObjPath, ObjectKind, TreeNode};
 use openvclient_core::{ConnectionProfile, Result, SessionHandle};
 use uuid::Uuid;
 
-use crate::app::{AppCtx, Cmd};
+use crate::app::{AppCtx, CatalogState, Cmd};
 use crate::bg::Job;
 use crate::conns::ConnState;
 use crate::theme::{self, ico};
@@ -23,12 +24,68 @@ enum Children {
 
 #[derive(Default)]
 pub struct SidebarState {
+    /// Applied filter, lowercased. Typing updates `filter_text` first and this
+    /// is refreshed after a short pause so filtering never blocks keystrokes.
     pub filter: String,
+    pub filter_text: String,
+    filter_changed_at: Option<Instant>,
+    /// Whether the drop-down result list is showing.
+    pub results_open: bool,
+    /// Highlighted row in the drop-down result list.
+    pub results_selected: usize,
+    /// Node to reveal in the tree once filtering closes: connection and the
+    /// `(kind, path)` of the target object. Ancestors are expanded lazily.
+    pub reveal: Option<RevealTarget>,
     children: HashMap<(Uuid, String), Children>,
     expanded: HashSet<(Uuid, String)>,
     collapsed_folders: HashSet<String>,
     kv_dbs: HashMap<Uuid, KvChildren>,
     res: HashMap<(Uuid, String), ResChildren>,
+}
+
+/// A tree node to scroll to and highlight after a filter result is chosen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevealTarget {
+    pub conn: Uuid,
+    pub kind: ObjectKind,
+    /// Name used to recognise the target row once it is rendered.
+    name: String,
+    /// Database the target lives in (from the profile's default database),
+    /// used to avoid expanding unrelated database branches.
+    database: Option<String>,
+    scrolled: bool,
+}
+
+impl RevealTarget {
+    /// Whether tree node `n` (of an already connection-matched tree) is the target.
+    fn matches(&self, n: &TreeNode) -> bool {
+        if n.kind != self.kind {
+            return false;
+        }
+        if self.kind == ObjectKind::Database {
+            return n.label.eq_ignore_ascii_case(&self.name);
+        }
+        // Tables/views/functions: SQL Server labels are "schema.name".
+        n.path.name.as_deref().is_some_and(|nm| nm.eq_ignore_ascii_case(&self.name)) || n.label.rsplit('.').next().is_some_and(|tail| tail.eq_ignore_ascii_case(&self.name))
+    }
+
+    /// Whether `n` is a container on the way to the target and should be
+    /// force-expanded. Only structure folders and the matching database are
+    /// opened, never leaf objects, so this never expands the whole tree.
+    fn is_ancestor(&self, n: &TreeNode) -> bool {
+        if !n.expandable {
+            return false;
+        }
+        match n.kind {
+            ObjectKind::Folder(FolderKind::Databases | FolderKind::SystemDatabases) => true,
+            ObjectKind::Database => self.database.as_deref().is_none_or(|d| n.label.eq_ignore_ascii_case(d)) || self.kind == ObjectKind::Database && n.label.eq_ignore_ascii_case(&self.name),
+            ObjectKind::Schema => self.kind != ObjectKind::Database,
+            ObjectKind::Folder(FolderKind::Tables | FolderKind::Views | FolderKind::MaterializedViews | FolderKind::Functions | FolderKind::Procedures | FolderKind::Programmability) => {
+                self.kind != ObjectKind::Database
+            }
+            _ => false,
+        }
+    }
 }
 
 enum ResChildren {
@@ -50,6 +107,32 @@ fn node_key(kind: ObjectKind, path: &ObjPath) -> String {
 }
 
 impl SidebarState {
+    /// Commit the typed text as the active filter. Called after a pause or Enter.
+    fn apply_filter(&mut self) {
+        self.filter = self.filter_text.trim().to_lowercase();
+        self.filter_changed_at = None;
+    }
+
+    /// Dismiss the drop-down and cancel the search entirely (Esc).
+    fn close_results(&mut self) {
+        self.filter.clear();
+        self.filter_text.clear();
+        self.filter_changed_at = None;
+        self.results_open = false;
+        self.results_selected = 0;
+    }
+
+    /// Choose a result: clear the filter, expand the connection's root and
+    /// queue the target node for reveal / scroll in the tree.
+    fn choose_result(&mut self, conn: Uuid, kind: ObjectKind, name: String, database: Option<String>) {
+        self.filter.clear();
+        self.filter_text.clear();
+        self.filter_changed_at = None;
+        self.close_results();
+        self.expand(conn);
+        self.reveal = Some(RevealTarget { conn, kind, name, database, scrolled: false });
+    }
+
     pub fn refresh_resource(&mut self, id: Uuid, node: &str) {
         self.res.remove(&(id, node.to_string()));
         if node.is_empty() {
@@ -94,6 +177,272 @@ impl SidebarState {
     pub fn refresh_node(&mut self, id: Uuid, kind: ObjectKind, path: &ObjPath) {
         self.children.remove(&(id, node_key(kind, path)));
     }
+
+    /// Whether an SQL node stays visible under `filter`, including its ancestors.
+    /// Only loaded branches are searched here; unloaded object names come from
+    /// the cached catalog instead, without expanding the whole tree.
+    fn sql_node_visible(&self, id: Uuid, n: &TreeNode, filter: &str) -> bool {
+        if filter.is_empty() || n.label.to_lowercase().contains(filter) || n.detail.as_deref().is_some_and(|d| d.to_lowercase().contains(filter)) {
+            return true;
+        }
+        if !n.expandable {
+            return false;
+        }
+        match self.children.get(&(id, node_key(n.kind, &n.path))) {
+            Some(Children::Ready(v)) => v.iter().any(|c| self.sql_node_visible(id, c, filter)),
+            Some(Children::Loading(_)) | None | Some(Children::Failed(_)) => false,
+        }
+    }
+
+    /// Same as [`Self::sql_node_visible`] for resource-tree nodes.
+    fn res_node_visible(&self, id: Uuid, n: &openvclient_core::resource::Node, filter: &str) -> bool {
+        if filter.is_empty() || n.label.to_lowercase().contains(filter) || n.id.to_lowercase().contains(filter) || n.detail.as_deref().is_some_and(|d| d.to_lowercase().contains(filter)) {
+            return true;
+        }
+        if !n.expandable {
+            return false;
+        }
+        match self.res.get(&(id, n.id.clone())) {
+            Some(ResChildren::Ready(v)) => v.iter().any(|c| self.res_node_visible(id, c, filter)),
+            Some(ResChildren::Loading(_)) | None | Some(ResChildren::Failed(_)) => false,
+        }
+    }
+
+    fn kv_db_visible(&self, d: &KvDatabase, filter: &str) -> bool {
+        filter.is_empty() || format!("db{} {}", d.index, d.keys).to_lowercase().contains(filter)
+    }
+}
+
+fn text_matches(text: &str, filter: &str) -> bool {
+    text.to_lowercase().contains(filter)
+}
+
+/// One row in the filter drop-down. `reveal` points at the tree node to open
+/// when the row is chosen; `kind`/`path` also drive the icon and colour.
+#[derive(Clone)]
+struct FilterHit {
+    kind: ObjectKind,
+    label: String,
+    detail: String,
+    conn: Uuid,
+    conn_name: String,
+    /// Object path, kept for callers that need to open the object directly.
+    #[allow(dead_code)]
+    path: ObjPath,
+    /// Default database of the connection, used to narrow reveal expansion.
+    database: Option<String>,
+    score: i32,
+}
+
+/// Collect every filter match across all connections into one flat list.
+/// `loading` is true while any catalog or database-root lookup is still in
+/// flight, so the panel can show "Searching…" instead of a false "No matches".
+fn collect_filter_hits(cx: &mut AppCtx, filter: &str) -> (Vec<FilterHit>, bool) {
+    let mut hits = Vec::new();
+    let mut loading = false;
+    if filter.is_empty() {
+        return (hits, loading);
+    }
+    let profiles: Vec<ConnectionProfile> = cx.store.ws.profiles.clone();
+    for p in profiles {
+        let id = p.id;
+        let default_db = {
+            let d = p.param("database");
+            (!d.is_empty()).then(|| d.to_string())
+        };
+        let session = cx.conns.session(id).cloned();
+        let Some(handle) = session else { continue };
+        match handle {
+            SessionHandle::Sql(_) => {
+                // Database names come from the object tree (root + Databases folder).
+                let (dbs, db_loading) = sql_databases(cx, id);
+                loading |= db_loading;
+                for n in dbs {
+                    if text_matches(&n.label, filter) {
+                        hits.push(FilterHit {
+                            kind: ObjectKind::Database,
+                            label: n.label.clone(),
+                            detail: n.detail.clone().unwrap_or_else(|| ObjectKind::Database.label().into()),
+                            conn: id,
+                            conn_name: p.name.clone(),
+                            path: ObjPath::db(&n.label),
+                            database: Some(n.label.clone()),
+                            score: score_hit(&n.label, filter),
+                        });
+                    }
+                }
+                // Tables / views / functions come from the cached catalog.
+                let cat_loading = matches!(cx.catalogs.get(&(id, None)), None | Some(CatalogState::Loading(_)));
+                loading |= cat_loading;
+                if let Some(catalog) = cx.catalog(id, None) {
+                    for (schema, name, kind) in &catalog.objects {
+                        let matched_col = catalog.columns.get(name).and_then(|cols| cols.iter().find(|c| text_matches(c, filter)));
+                        if text_matches(name, filter) || text_matches(schema, filter) || matched_col.is_some() {
+                            let mut path = ObjPath::default().with_name(name);
+                            if !schema.is_empty() {
+                                path = path.with_schema(schema);
+                            }
+                            let detail = if let Some(col) = matched_col {
+                                format!("{} · {}", if schema.is_empty() { kind.label() } else { schema }, col)
+                            } else if schema.is_empty() {
+                                kind.label().to_string()
+                            } else {
+                                schema.clone()
+                            };
+                            hits.push(FilterHit {
+                                kind: *kind,
+                                label: name.clone(),
+                                detail,
+                                conn: id,
+                                conn_name: p.name.clone(),
+                                path,
+                                database: default_db.clone().or_else(|| if schema.is_empty() { None } else { Some(schema.clone()) }),
+                                score: score_hit(name, filter),
+                            });
+                        }
+                    }
+                    for name in &catalog.functions {
+                        if text_matches(name, filter) {
+                            hits.push(FilterHit {
+                                kind: ObjectKind::Function,
+                                label: name.clone(),
+                                detail: "function".into(),
+                                conn: id,
+                                conn_name: p.name.clone(),
+                                path: ObjPath::default().with_name(name),
+                                database: default_db.clone(),
+                                score: score_hit(name, filter),
+                            });
+                        }
+                    }
+                }
+            }
+            SessionHandle::KeyValue(_) => {
+                if let Some(KvChildren::Ready(dbs)) = cx.sidebar.kv_dbs.get(&id) {
+                    for d in dbs.iter().filter(|d| d.keys > 0 && cx.sidebar.kv_db_visible(d, filter)) {
+                        hits.push(FilterHit {
+                            kind: ObjectKind::Database,
+                            label: format!("db{}", d.index),
+                            detail: format!("{} keys", d.keys),
+                            conn: id,
+                            conn_name: p.name.clone(),
+                            path: ObjPath::default(),
+                            database: None,
+                            score: score_hit(&format!("db{}", d.index), filter),
+                        });
+                    }
+                }
+            }
+            SessionHandle::Containers(_) => {
+                for s in Section::ALL {
+                    if text_matches(s.label(), filter) {
+                        hits.push(FilterHit {
+                            kind: ObjectKind::Folder(FolderKind::Databases),
+                            label: s.label().into(),
+                            detail: p.name.clone(),
+                            conn: id,
+                            conn_name: p.name.clone(),
+                            path: ObjPath::default(),
+                            database: None,
+                            score: score_hit(s.label(), filter),
+                        });
+                    }
+                }
+            }
+            SessionHandle::Resource(_) => {
+                if let Some(ResChildren::Ready(nodes)) = cx.sidebar.res.get(&(id, String::new())) {
+                    for n in nodes.iter().filter(|n| cx.sidebar.res_node_visible(id, n, filter)) {
+                        hits.push(FilterHit {
+                            kind: ObjectKind::Folder(FolderKind::Databases),
+                            label: n.label.clone(),
+                            detail: n.id.clone(),
+                            conn: id,
+                            conn_name: p.name.clone(),
+                            path: ObjPath::default(),
+                            database: None,
+                            score: score_hit(&n.label, filter),
+                        });
+                    }
+                }
+            }
+        }
+        // The connection itself matches by name/summary (clicking selects it).
+        if text_matches(&p.name, filter) || text_matches(&p.summary(), filter) {
+            hits.push(FilterHit {
+                kind: ObjectKind::Schema,
+                label: p.name.clone(),
+                detail: p.summary(),
+                conn: id,
+                conn_name: p.name.clone(),
+                path: ObjPath::default(),
+                database: None,
+                score: score_hit(&p.name, filter),
+            });
+        }
+    }
+    hits.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase())));
+    hits.truncate(50);
+    (hits, loading)
+}
+
+/// Prefix matches and word starts rank above mid-string hits.
+fn score_hit(label: &str, filter: &str) -> i32 {
+    let l = label.to_lowercase();
+    if l == filter {
+        1000
+    } else if l.starts_with(filter) {
+        600
+    } else if l.contains(filter) {
+        300
+    } else {
+        100 // matched via detail / column / schema instead
+    }
+}
+
+fn catalog_matches(catalog: &Catalog, filter: &str) -> bool {
+    catalog.schemas.iter().any(|s| text_matches(s, filter))
+        || catalog.objects.iter().any(|(schema, name, _)| text_matches(name, filter) || text_matches(schema, filter))
+        || catalog.functions.iter().any(|f| text_matches(f, filter))
+        || catalog.columns.iter().any(|(table, cols)| text_matches(table, filter) || cols.iter().any(|c| text_matches(c, filter)))
+}
+
+/// Whether a SQL connection's database names or cached catalog match `filter`.
+/// Both are one lightweight lookup per connection, never a full tree expansion.
+fn sql_objects_match(cx: &mut AppCtx, id: Uuid, filter: &str) -> bool {
+    let (dbs, _) = sql_databases(cx, id);
+    if dbs.iter().any(|n| text_matches(&n.label, filter)) {
+        return true;
+    }
+    cx.catalog(id, None).is_some_and(|c| catalog_matches(c, filter))
+}
+
+/// A connection matches its profile, its loaded tree, or its cached catalog.
+/// Catalog lookup is one lightweight job per connection, instead of expanding
+/// every folder in the tree on each keystroke.
+fn connection_matches(cx: &mut AppCtx, p: &ConnectionProfile, filter: &str) -> bool {
+    if filter.is_empty() || text_matches(&p.name, filter) || text_matches(&p.summary(), filter) {
+        return true;
+    }
+    let id = p.id;
+    match cx.conns.session(id).cloned() {
+        Some(SessionHandle::Sql(_)) => {
+            let loaded = match cx.sidebar.children.get(&(id, ROOT.into())) {
+                Some(Children::Ready(v)) => v.iter().any(|n| cx.sidebar.sql_node_visible(id, n, filter)),
+                _ => false,
+            };
+            loaded || sql_objects_match(cx, id, filter)
+        }
+        Some(SessionHandle::Resource(_)) => match cx.sidebar.res.get(&(id, String::new())) {
+            Some(ResChildren::Ready(v)) => v.iter().any(|n| cx.sidebar.res_node_visible(id, n, filter)),
+            _ => false,
+        },
+        Some(SessionHandle::KeyValue(_)) => match cx.sidebar.kv_dbs.get(&id) {
+            Some(KvChildren::Ready(dbs)) => dbs.iter().any(|d| d.keys > 0 && cx.sidebar.kv_db_visible(d, filter)),
+            _ => false,
+        },
+        Some(SessionHandle::Containers(_)) => Section::ALL.iter().any(|s| text_matches(s.label(), filter)),
+        None => false,
+    }
 }
 
 pub fn ui(ui: &mut egui::Ui, cx: &mut AppCtx) {
@@ -110,8 +459,56 @@ pub fn ui(ui: &mut egui::Ui, cx: &mut AppCtx) {
             }
         });
     });
-    ui.add(egui::TextEdit::singleline(&mut cx.sidebar.filter).hint_text(ico(ICON_FILTER_LIST, "Filter")).desired_width(f32::INFINITY));
+    let response = ui.add(egui::TextEdit::singleline(&mut cx.sidebar.filter_text).hint_text(ico(ICON_FILTER_LIST, "Filter")).desired_width(f32::INFINITY));
+    let filter_rect = response.rect;
+    if response.changed() {
+        cx.sidebar.filter_changed_at = Some(Instant::now());
+        cx.sidebar.results_open = !cx.sidebar.filter_text.trim().is_empty();
+        cx.sidebar.results_selected = 0;
+        if cx.sidebar.filter_text.trim().is_empty() {
+            cx.sidebar.apply_filter();
+        }
+    }
+    let pause_elapsed = cx.sidebar.filter_changed_at.is_some_and(|at| at.elapsed() >= Duration::from_millis(180));
+    if pause_elapsed {
+        cx.sidebar.apply_filter();
+    }
     ui.add_space(theme::space::XS);
+
+    // Arrow keys / Enter / Esc navigate the drop-down while it is open.
+    let (down, up, enter, esc) = ui.input_mut(|i| {
+        (
+            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
+            i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
+            i.consume_key(egui::Modifiers::NONE, Key::Enter),
+            i.consume_key(egui::Modifiers::NONE, Key::Escape),
+        )
+    });
+    if cx.sidebar.results_open {
+        if down {
+            cx.sidebar.results_selected += 1;
+        }
+        if up {
+            cx.sidebar.results_selected = cx.sidebar.results_selected.saturating_sub(1);
+        }
+        if esc {
+            cx.sidebar.close_results();
+        }
+        if down || up || esc {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    // Floating result list anchored under the filter box. This is the ONLY
+    // place the filter applies: the tree below keeps rendering unchanged, so
+    // typing never hides, collapses or re-orders any tree row.
+    let filter = cx.sidebar.filter.clone();
+    if cx.sidebar.results_open && !filter.is_empty() {
+        if let Some(hit) = filter_dropdown(ui, cx, filter_rect, &filter, enter) {
+            cx.sidebar.choose_result(hit.conn, hit.kind, hit.label, hit.database);
+            ui.ctx().request_repaint();
+        }
+    }
 
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
@@ -126,7 +523,10 @@ pub fn ui(ui: &mut egui::Ui, cx: &mut AppCtx) {
             });
             return;
         }
-        let filter = cx.sidebar.filter.to_lowercase();
+        // The tree is deliberately rendered with an EMPTY filter: the filter
+        // only drives the floating result list, never hides, collapses or
+        // re-orders any tree row. Choosing a result reveals its node below.
+        let filter = "";
         let folders = cx.store.all_folders();
         // Root-level connections first, then folders.
         let mut root: Vec<ConnectionProfile> = cx.store.ws.profiles.iter().filter(|p| p.folder.trim_matches('/').is_empty()).cloned().collect();
@@ -142,7 +542,8 @@ pub fn ui(ui: &mut egui::Ui, cx: &mut AppCtx) {
             }
             let mut profiles: Vec<ConnectionProfile> = cx.store.ws.profiles.iter().filter(|p| p.folder.trim_matches('/') == f).cloned().collect();
             profiles.sort_by_key(|p| p.name.to_lowercase());
-            let matches_filter = filter.is_empty() || f.to_lowercase().contains(&filter) || cx.store.ws.profiles.iter().any(|p| p.folder.starts_with(&f) && p.name.to_lowercase().contains(&filter));
+            let folder_profiles: Vec<ConnectionProfile> = cx.store.ws.profiles.iter().filter(|p| p.folder.starts_with(&f)).cloned().collect();
+            let matches_filter = filter.is_empty() || text_matches(&f, &filter) || folder_profiles.iter().any(|p| connection_matches(cx, p, &filter));
             if !matches_filter {
                 continue;
             }
@@ -255,13 +656,231 @@ pub(crate) fn elided(ui: &egui::Ui, text: &str, font: egui::FontId, color: egui:
     ui.painter().layout_job(job)
 }
 
+/// Root-tree nodes that represent a database: `Database` on MySQL/PostgreSQL/
+/// SQL Server, a top-level `Schema` on SQLite (attached databases).
+fn is_database_node(kind: ObjectKind) -> bool {
+    matches!(kind, ObjectKind::Database | ObjectKind::Schema)
+}
+
+/// Load a node's children through the sidebar's shared cache. Returns
+/// `(nodes, still_loading)`. The cache key matches [`node_key`] / [`ROOT`], so
+/// results are reused by the expanded tree and vice versa.
+fn load_sql_nodes(cx: &mut AppCtx, id: Uuid, parent: Option<(ObjectKind, ObjPath)>) -> (Vec<TreeNode>, bool) {
+    let key = parent.as_ref().map(|(k, p)| node_key(*k, p)).unwrap_or_else(|| ROOT.into());
+    let ck = (id, key.clone());
+    if !cx.sidebar.children.contains_key(&ck) {
+        let Some(s) = cx.conns.session(id).and_then(|h| h.sql()).cloned() else {
+            return (vec![], false);
+        };
+        let p = parent.clone();
+        cx.sidebar.children.insert(ck.clone(), Children::Loading(cx.bg.spawn("", async move { s.children(p).await })));
+    }
+    if let Some(Children::Loading(job)) = cx.sidebar.children.get_mut(&ck) {
+        if let Some(r) = job.take() {
+            let v = match r {
+                Ok(v) => Children::Ready(v),
+                Err(e) => Children::Failed(e.message),
+            };
+            cx.sidebar.children.insert(ck.clone(), v);
+        } else if job.is_dead() {
+            cx.sidebar.children.remove(&ck);
+            return (vec![], true);
+        }
+    }
+    match cx.sidebar.children.get(&ck) {
+        Some(Children::Ready(v)) => (v.clone(), false),
+        Some(Children::Failed(_)) => (vec![], false),
+        _ => (vec![], true),
+    }
+}
+
+/// Pull database-level nodes out of a set of root nodes plus the children of a
+/// "Databases" folder. MySQL/PostgreSQL put `Database` nodes at the root and
+/// SQLite puts top-level `Schema` nodes there, but SQL Server nests its
+/// databases one level down under a `Databases` folder.
+fn collect_database_nodes(roots: &[TreeNode], nested: &[TreeNode]) -> Vec<TreeNode> {
+    let mut out: Vec<TreeNode> = roots.iter().filter(|n| is_database_node(n.kind)).cloned().collect();
+    out.extend(nested.iter().filter(|n| matches!(n.kind, ObjectKind::Database)).cloned());
+    out
+}
+
+/// Database-level nodes of a SQL connection. The catalog only carries the
+/// current database's objects (and its schema names on PostgreSQL/SQL Server),
+/// so database names come from the object tree. MySQL/PostgreSQL return
+/// `Database` nodes at the root, SQLite returns top-level `Schema` nodes, and
+/// SQL Server returns a `Databases` folder whose children are the databases.
+/// Only these two fixed levels are ever loaded (never the whole object tree),
+/// and the shared cache means an already-expanded tree costs nothing extra.
+/// Returns `(nodes, still_loading)`.
+fn sql_databases(cx: &mut AppCtx, id: Uuid) -> (Vec<TreeNode>, bool) {
+    let (roots, mut loading) = load_sql_nodes(cx, id, None);
+    let mut nested = Vec::new();
+    for f in roots.iter().filter(|n| n.expandable && matches!(n.kind, ObjectKind::Folder(FolderKind::Databases))) {
+        let (kids, kid_loading) = load_sql_nodes(cx, id, Some((f.kind, f.path.clone())));
+        loading |= kid_loading;
+        nested.extend(kids);
+    }
+    (collect_database_nodes(&roots, &nested), loading)
+}
+
+/// Floating, standalone result list shown under the filter box. Results are
+/// flat and global (all connections); choosing one reveals its tree node.
+/// Keyboard navigation is handled in [`ui`]; this only renders and reports clicks.
+fn filter_dropdown(ui: &mut egui::Ui, cx: &mut AppCtx, anchor: egui::Rect, filter: &str, activate: bool) -> Option<FilterHit> {
+    let ctx = ui.ctx().clone();
+    let mut chosen = None;
+    let id = egui::Id::unique("sidebar_filter_results");
+    let width = anchor.width();
+    let pos = anchor.left_bottom();
+    let area = egui::Area::new(id).fixed_pos(pos).order(egui::Order::Foreground).movable(false);
+    area.show(&ctx, |ui| {
+        ui.set_width(width);
+        let t = theme::tokens(ui);
+        let (hits, loading) = collect_filter_hits(cx, filter);
+        if activate && let Some(h) = hits.get(cx.sidebar.results_selected) {
+            chosen = Some(h.clone());
+        }
+        let frame = egui::Frame::new().fill(t.card).stroke(egui::Stroke::new(1.0, t.border)).corner_radius(6.0).inner_margin(egui::Margin::symmetric(4, 4));
+        frame.show(ui, |ui| {
+            if hits.is_empty() {
+                ui.add_space(theme::space::XS);
+                ui.horizontal(|ui| {
+                    ui.add_space(theme::space::SM);
+                    ui.label(RichText::new(if loading { "Searching…" } else { "No matches" }).small().color(t.muted_fg));
+                });
+                ui.add_space(theme::space::XS);
+            } else {
+                if cx.sidebar.results_selected >= hits.len() {
+                    cx.sidebar.results_selected = hits.len() - 1;
+                }
+                let selected = cx.sidebar.results_selected;
+                let row_h = 30.0;
+                let moved = ui.input(|i| i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::ArrowUp));
+                egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, true]).show_rows(ui, row_h, hits.len(), |ui, range| {
+                    for i in range {
+                        let h = &hits[i];
+                        let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), row_h), egui::Sense::click());
+                        let is_sel = i == selected;
+                        if is_sel {
+                            ui.painter().rect_filled(rect, 4.0, t.selection);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, 4.0, t.muted);
+                        }
+                        let p = ui.painter().with_clip_rect(rect.shrink(2.0));
+                        let cy = rect.center().y;
+                        let color = match h.kind {
+                            ObjectKind::Table | ObjectKind::Database => t.info,
+                            ObjectKind::View | ObjectKind::MaterializedView => t.accent,
+                            ObjectKind::Function | ObjectKind::Procedure => t.warning,
+                            _ => t.muted_fg,
+                        };
+                        p.text(egui::pos2(rect.left() + 10.0, cy), egui::Align2::LEFT_CENTER, String::from(kind_icon(h.kind)), egui::FontId::proportional(theme::icon::SM + 1.0), color);
+                        let label_galley = elided(ui, &h.label, egui::FontId::proportional(13.0), t.fg, rect.width() * 0.55);
+                        p.galley(egui::pos2(rect.left() + 34.0, cy - label_galley.size().y / 2.0), label_galley, t.fg);
+                        // Connection name as qualifier, then object detail.
+                        let qualifier = format!("{} · {}", h.conn_name, h.detail);
+                        let dx = rect.left() + 34.0 + rect.width() * 0.55 + 8.0;
+                        if dx < rect.right() - 6.0 {
+                            let g = elided(ui, &qualifier, egui::FontId::proportional(11.0), t.muted_fg, rect.right() - 6.0 - dx);
+                            p.galley(egui::pos2(dx, cy - g.size().y / 2.0), g, t.muted_fg);
+                        }
+                        if is_sel && moved {
+                            resp.scroll_to_me(None);
+                        }
+                        if resp.clicked() {
+                            chosen = Some(h.clone());
+                        }
+                        resp.on_hover_text(format!("{}\n{}\n{}", h.label, h.detail, h.conn_name));
+                    }
+                });
+            }
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(theme::space::SM);
+            ui.label(RichText::new("↑↓ move · Enter reveal · Esc close").small().color(t.muted_fg));
+        });
+    });
+    chosen
+}
+
+/// Flat catalog results shown while filtering, so the user sees the matched
+/// table immediately without expanding the whole tree.
+fn catalog_result_rows(ui: &mut egui::Ui, cx: &mut AppCtx, id: Uuid, indent: f32, filter: &str) {
+    let t = theme::tokens(ui);
+    let mut loading = matches!(cx.catalogs.get(&(id, None)), None | Some(CatalogState::Loading(_)));
+    let mut hits: Vec<(ObjectKind, String, String, ObjPath)> = cx
+        .catalog(id, None)
+        .map(|catalog| {
+            let mut rows = Vec::new();
+            for (schema, name, kind) in &catalog.objects {
+                let matched_col = catalog.columns.get(name).and_then(|cols| cols.iter().find(|c| text_matches(c, filter)));
+                if text_matches(name, filter) || text_matches(schema, filter) || matched_col.is_some() {
+                    let mut path = ObjPath::default().with_name(name);
+                    if !schema.is_empty() {
+                        path = path.with_schema(schema);
+                    }
+                    let detail = if let Some(col) = matched_col {
+                        format!("{} · {}", if schema.is_empty() { kind.label() } else { schema }, col)
+                    } else if schema.is_empty() {
+                        kind.label().to_string()
+                    } else {
+                        schema.clone()
+                    };
+                    rows.push((*kind, name.clone(), detail, path));
+                }
+            }
+            for name in &catalog.functions {
+                if text_matches(name, filter) {
+                    rows.push((ObjectKind::Function, name.clone(), "function".into(), ObjPath::default().with_name(name)));
+                }
+            }
+            rows
+        })
+        .unwrap_or_default();
+    // Database names are authoritative in the object tree's root, not in the
+    // catalog (whose `schemas` are only schema names on SQL Server/PostgreSQL).
+    let (dbs, db_loading) = sql_databases(cx, id);
+    loading |= db_loading;
+    for n in dbs {
+        if text_matches(&n.label, filter) {
+            hits.push((ObjectKind::Database, n.label.clone(), ObjectKind::Database.label().into(), ObjPath::db(&n.label)));
+        }
+    }
+    hits.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+    hits.truncate(50);
+    if hits.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_space(indent + 38.0);
+            ui.label(RichText::new(if loading { "Searching…" } else { "No matches" }).small().color(t.muted_fg));
+        });
+        return;
+    }
+    for (kind, name, detail, path) in hits.drain(..) {
+        let color = match kind {
+            ObjectKind::Table | ObjectKind::Database => t.info,
+            ObjectKind::View | ObjectKind::MaterializedView => t.accent,
+            ObjectKind::Function | ObjectKind::Procedure => t.warning,
+            _ => t.muted_fg,
+        };
+        let resp = row(ui, indent, None, kind_icon(kind), color, &name, &detail, false);
+        if resp.double_clicked() {
+            if kind == ObjectKind::Database {
+                // Match the tree's database node: open a SQL editor on that database.
+                cx.cmd(Cmd::NewSql { conn: id, database: path.database.clone(), text: String::new() });
+            } else if kind.has_rows() {
+                cx.cmd(Cmd::OpenTable { conn: id, kind, path });
+            } else {
+                cx.cmd(Cmd::OpenObject { conn: id, kind, path });
+            }
+        }
+    }
+}
+
 fn connection_row(ui: &mut egui::Ui, cx: &mut AppCtx, p: &ConnectionProfile, indent: f32, filter: &str) {
     let t = theme::tokens(ui);
     let id = p.id;
-    let has_match = filter.is_empty()
-        || p.name.to_lowercase().contains(filter)
-        || p.summary().to_lowercase().contains(filter)
-        || cx.sidebar.children.iter().any(|((c, _), ch)| *c == id && matches!(ch, Children::Ready(v) if v.iter().any(|n| n.label.to_lowercase().contains(filter))));
+    let has_match = connection_matches(cx, p, filter);
     if !has_match {
         return;
     }
@@ -273,6 +892,7 @@ fn connection_row(ui: &mut egui::Ui, cx: &mut AppCtx, p: &ConnectionProfile, ind
         None => (t.muted_fg.gamma_multiply(0.6), "disconnected"),
     };
     let connected = matches!(state, Some(ConnState::Connected(_)));
+    let session = cx.conns.session(id).cloned();
     let open = connected && cx.sidebar.is_expanded(id, ROOT);
     let selected = cx.selected_conn == Some(id);
     let trailing = if p.environment.is_protected() { 50.0 } else { 18.0 };
@@ -320,14 +940,24 @@ fn connection_row(ui: &mut egui::Ui, cx: &mut AppCtx, p: &ConnectionProfile, ind
         });
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
     }
-    if open {
-        let handle = cx.conns.session(id).cloned();
-        match handle {
+    let profile_match = !filter.is_empty() && (text_matches(&p.name, filter) || text_matches(&p.summary(), filter));
+    // The profile summary embeds the default database name, so a database hit
+    // can look like a profile match. Prefer flat catalog results whenever the
+    // filter actually matches a catalog object (incl. database names).
+    let catalog_hit = !filter.is_empty() && matches!(&session, Some(SessionHandle::Sql(_))) && sql_objects_match(cx, id, filter);
+    if !filter.is_empty() && matches!(&session, Some(SessionHandle::Sql(_))) && (!profile_match || catalog_hit) {
+        // Filtering shows flat catalog hits; it must not expand every folder.
+        catalog_result_rows(ui, cx, id, indent + 14.0, filter);
+    } else if open {
+        match session {
             Some(SessionHandle::Sql(_)) => sql_children(ui, cx, id, None, indent + 14.0, filter),
-            Some(SessionHandle::KeyValue(_)) => kv_children(ui, cx, id, indent + 14.0),
+            Some(SessionHandle::KeyValue(_)) => kv_children(ui, cx, id, indent + 14.0, filter),
             Some(SessionHandle::Resource(_)) => resource_children(ui, cx, id, None, indent + 14.0, filter),
             Some(SessionHandle::Containers(_)) => {
                 for s in Section::ALL {
+                    if !filter.is_empty() && !text_matches(s.label(), filter) {
+                        continue;
+                    }
                     if row(ui, indent + 14.0, None, s.icon(), t.muted_fg, s.label(), "", false).clicked() {
                         cx.cmd(Cmd::OpenDocker { conn: id, section: s });
                     }
@@ -430,7 +1060,7 @@ fn connection_menu(ui: &mut egui::Ui, cx: &mut AppCtx, p: &ConnectionProfile) {
     }
 }
 
-fn kv_children(ui: &mut egui::Ui, cx: &mut AppCtx, id: Uuid, indent: f32) {
+fn kv_children(ui: &mut egui::Ui, cx: &mut AppCtx, id: Uuid, indent: f32, filter: &str) {
     let t = theme::tokens(ui);
     if !cx.sidebar.kv_dbs.contains_key(&id)
         && let Some(s) = cx.conns.session(id).and_then(|h| h.kv()).cloned()
@@ -450,7 +1080,7 @@ fn kv_children(ui: &mut egui::Ui, cx: &mut AppCtx, id: Uuid, indent: f32) {
     }
     match cx.sidebar.kv_dbs.get(&id) {
         Some(KvChildren::Ready(dbs)) => {
-            let dbs: Vec<KvDatabase> = dbs.iter().filter(|d| d.keys > 0).cloned().collect();
+            let dbs: Vec<KvDatabase> = dbs.iter().filter(|d| d.keys > 0 && cx.sidebar.kv_db_visible(d, filter)).cloned().collect();
             let any = !dbs.is_empty();
             for d in dbs {
                 if row(ui, indent, None, ICON_DATABASE, t.muted_fg, &format!("db{}", d.index), &format!("{} keys", d.keys), false).clicked() {
@@ -460,11 +1090,13 @@ fn kv_children(ui: &mut egui::Ui, cx: &mut AppCtx, id: Uuid, indent: f32) {
             if !any {
                 ui.horizontal(|ui| {
                     ui.add_space(indent + 38.0);
-                    ui.label(RichText::new("All databases are empty").small().color(t.muted_fg));
+                    ui.label(RichText::new(if filter.is_empty() { "All databases are empty" } else { "No matches" }).small().color(t.muted_fg));
                 });
             }
-            if row(ui, indent, None, ICON_TERMINAL, t.muted_fg, "Console & server info", "", false).clicked() {
-                cx.cmd(Cmd::OpenRedis { conn: id, db: 0 });
+            if filter.is_empty() || "console & server info".contains(filter) {
+                if row(ui, indent, None, ICON_TERMINAL, t.muted_fg, "Console & server info", "", false).clicked() {
+                    cx.cmd(Cmd::OpenRedis { conn: id, db: 0 });
+                }
             }
         }
         Some(KvChildren::Failed(e)) => {
@@ -482,6 +1114,7 @@ fn kv_children(ui: &mut egui::Ui, cx: &mut AppCtx, id: Uuid, indent: f32) {
 
 fn sql_children(ui: &mut egui::Ui, cx: &mut AppCtx, id: Uuid, parent: Option<(ObjectKind, ObjPath)>, indent: f32, filter: &str) {
     let t = theme::tokens(ui);
+    let reveal = cx.sidebar.reveal.clone().filter(|r| r.conn == id);
     let key = parent.as_ref().map(|(k, p)| node_key(*k, p)).unwrap_or_else(|| ROOT.into());
     let ck = (id, key.clone());
     if !cx.sidebar.children.contains_key(&ck) {
@@ -525,15 +1158,24 @@ fn sql_children(ui: &mut egui::Ui, cx: &mut AppCtx, id: Uuid, parent: Option<(Ob
     if nodes.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(indent + 38.0);
-            ui.label(RichText::new("Empty").small().color(t.muted_fg));
+            ui.label(RichText::new(if filter.is_empty() { "Empty" } else { "No matches" }).small().color(t.muted_fg));
         });
     }
+    let had_nodes = !nodes.is_empty();
+    let mut shown = 0;
     for n in nodes {
-        let nk = node_key(n.kind, &n.path);
-        let expanded = n.expandable && cx.sidebar.is_expanded(id, &nk);
-        let is_folder = matches!(n.kind, ObjectKind::Folder(_));
-        if !filter.is_empty() && !is_folder && !expanded && !n.label.to_lowercase().contains(filter) && !matches!(n.kind, ObjectKind::Database | ObjectKind::Schema) {
+        if !cx.sidebar.sql_node_visible(id, &n, filter) {
             continue;
+        }
+        shown += 1;
+        let nk = node_key(n.kind, &n.path);
+        let is_target = reveal.as_ref().is_some_and(|r| r.matches(&n));
+        // Only force-open ancestors until the target has been scrolled into
+        // view; afterwards the user is free to fold folders again.
+        let force = reveal.as_ref().is_some_and(|r| !r.scrolled && r.is_ancestor(&n));
+        let expanded = n.expandable && (force || cx.sidebar.is_expanded(id, &nk));
+        if force && !cx.sidebar.is_expanded(id, &nk) {
+            cx.sidebar.expanded.insert((id, nk.clone()));
         }
         let color = match n.kind {
             ObjectKind::Table | ObjectKind::Database => t.info,
@@ -542,7 +1184,13 @@ fn sql_children(ui: &mut egui::Ui, cx: &mut AppCtx, id: Uuid, parent: Option<(Ob
             ObjectKind::Constraint | ObjectKind::Index => t.warning,
             _ => t.muted_fg,
         };
-        let resp = row(ui, indent, n.expandable.then_some(expanded), kind_icon(n.kind), color, &n.label, n.detail.as_deref().unwrap_or(""), false);
+        let resp = row(ui, indent, n.expandable.then_some(expanded), kind_icon(n.kind), color, &n.label, n.detail.as_deref().unwrap_or(""), is_target);
+        if is_target && reveal.as_ref().is_some_and(|r| !r.scrolled) {
+            resp.scroll_to_me(Some(egui::Align::Center));
+            if let Some(r) = cx.sidebar.reveal.as_mut() {
+                r.scrolled = true;
+            }
+        }
         if resp.clicked() && n.expandable {
             cx.sidebar.toggle(id, &nk);
         }
@@ -565,6 +1213,12 @@ fn sql_children(ui: &mut egui::Ui, cx: &mut AppCtx, id: Uuid, parent: Option<(Ob
         if expanded {
             sql_children(ui, cx, id, Some((n.kind, n.path.clone())), indent + 14.0, filter);
         }
+    }
+    if !filter.is_empty() && had_nodes && shown == 0 {
+        ui.horizontal(|ui| {
+            ui.add_space(indent + 38.0);
+            ui.label(RichText::new("No matches").small().color(t.muted_fg));
+        });
     }
 }
 
@@ -812,21 +1466,24 @@ fn resource_children(ui: &mut egui::Ui, cx: &mut AppCtx, id: Uuid, parent: Optio
     if nodes.is_empty() {
         ui.horizontal(|ui| {
             ui.add_space(indent + 38.0);
-            ui.label(RichText::new("Empty").small().color(t.muted_fg));
+            ui.label(RichText::new(if filter.is_empty() { "Empty" } else { "No matches" }).small().color(t.muted_fg));
         });
     }
     let s = cx.conns.session(id).and_then(|h| h.resource()).cloned();
     // Storage: the sidebar shows folders; files are browsed in the file manager.
     let folders_only = s.as_ref().is_some_and(|s| s.file_browser());
+    let had_nodes = !nodes.is_empty();
+    let mut shown = 0;
     for n in nodes {
         if folders_only && !n.expandable && n.kind != "terminal" {
             continue;
         }
-        let nk = format!("res|{}", n.id);
-        let expanded = n.expandable && cx.sidebar.is_expanded(id, &nk);
-        if !filter.is_empty() && !expanded && !n.expandable && !n.label.to_lowercase().contains(filter) {
+        if !cx.sidebar.res_node_visible(id, &n, filter) {
             continue;
         }
+        shown += 1;
+        let nk = format!("res|{}", n.id);
+        let expanded = n.expandable && cx.sidebar.is_expanded(id, &nk);
         let resp = row(ui, indent, n.expandable.then_some(expanded), crate::views::resource::node_icon(n.icon), t.info, &n.label, n.detail.as_deref().unwrap_or(""), false);
         if resp.clicked() {
             if n.expandable {
@@ -866,5 +1523,154 @@ fn resource_children(ui: &mut egui::Ui, cx: &mut AppCtx, id: Uuid, parent: Optio
         if expanded {
             resource_children(ui, cx, id, Some(n.id.clone()), indent + 14.0, filter);
         }
+    }
+    if !filter.is_empty() && had_nodes && shown == 0 {
+        ui.horizontal(|ui| {
+            ui.add_space(indent + 38.0);
+            ui.label(RichText::new("No matches").small().color(t.muted_fg));
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openvclient_core::sql::{FolderKind, ObjPath, ObjectKind, TreeNode};
+
+    fn leaf(kind: ObjectKind, label: &str, path: ObjPath) -> TreeNode {
+        TreeNode { kind, label: label.into(), path, detail: None, expandable: false }
+    }
+
+    #[test]
+    fn sql_filter_keeps_ancestors_of_matching_objects() {
+        let id = Uuid::nil();
+        let mut sidebar = SidebarState::default();
+        let schema_path = ObjPath::default().with_schema("public");
+        let tables_path = schema_path.clone().with_name("tables");
+        let tables = TreeNode::folder(FolderKind::Tables, tables_path.clone());
+        let orders = leaf(ObjectKind::Table, "orders", tables_path.clone().with_name("orders"));
+        let users = leaf(ObjectKind::Table, "users", tables_path.clone().with_name("users"));
+        sidebar.children.insert((id, node_key(ObjectKind::Folder(FolderKind::Tables), &tables_path)), Children::Ready(vec![orders.clone(), users]));
+        let schema = TreeNode::new(ObjectKind::Schema, "public", schema_path.clone());
+        sidebar.children.insert((id, node_key(ObjectKind::Schema, &schema_path)), Children::Ready(vec![tables.clone()]));
+
+        let other_path = ObjPath::default().with_schema("other");
+        let other = TreeNode::new(ObjectKind::Schema, "other", other_path.clone());
+        sidebar.children.insert((id, node_key(ObjectKind::Schema, &other_path)), Children::Ready(vec![]));
+
+        assert!(sidebar.sql_node_visible(id, &tables, "orders"));
+        assert!(sidebar.sql_node_visible(id, &schema, "orders"));
+        assert!(sidebar.sql_node_visible(id, &orders, "orders"));
+        assert!(!sidebar.sql_node_visible(id, &other, "orders"));
+    }
+
+    #[test]
+    fn sql_filter_does_not_keep_unloaded_branches() {
+        let id = Uuid::nil();
+        let sidebar = SidebarState::default();
+        let path = ObjPath::default().with_schema("public");
+        let schema = TreeNode::new(ObjectKind::Schema, "public", path);
+        assert!(!sidebar.sql_node_visible(id, &schema, "orders"));
+    }
+
+    #[test]
+    fn catalog_search_matches_tables_and_columns() {
+        let catalog = Catalog {
+            schemas: vec!["public".into()],
+            objects: vec![("public".into(), "orders".into(), ObjectKind::Table)],
+            columns: HashMap::from([("orders".into(), vec!["email".into()])]),
+            functions: vec![],
+        };
+        assert!(catalog_matches(&catalog, "orders"));
+        assert!(catalog_matches(&catalog, "email"));
+        assert!(catalog_matches(&catalog, "public")); // database / schema name
+        assert!(!catalog_matches(&catalog, "missing"));
+    }
+
+    #[test]
+    fn database_nodes_cover_sqlserver_and_sqlite() {
+        // SQL Server / MySQL / PostgreSQL expose databases as Database nodes.
+        assert!(is_database_node(ObjectKind::Database));
+        // SQLite exposes attached databases as top-level Schema nodes.
+        assert!(is_database_node(ObjectKind::Schema));
+        // Objects are not database-level nodes.
+        assert!(!is_database_node(ObjectKind::Table));
+        assert!(!is_database_node(ObjectKind::Folder(FolderKind::Tables)));
+    }
+
+    #[test]
+    fn sqlserver_databases_are_found_under_folder() {
+        // SQL Server's root only has folders; databases live one level down.
+        let roots = vec![TreeNode::folder(FolderKind::Databases, ObjPath::default()), TreeNode::folder(FolderKind::Security, ObjPath::default())];
+        let nested = vec![
+            TreeNode::new(ObjectKind::Database, "LC1023", ObjPath::db("LC1023")),
+            TreeNode::new(ObjectKind::Database, "LCM3v81_ERP", ObjPath::db("LCM3v81_ERP")),
+            TreeNode::folder(FolderKind::SystemDatabases, ObjPath::default()),
+        ];
+        let dbs = collect_database_nodes(&roots, &nested);
+        let names: Vec<&str> = dbs.iter().map(|n| n.label.as_str()).collect();
+        assert!(names.contains(&"LC1023"));
+        assert!(names.contains(&"LCM3v81_ERP"));
+        assert_eq!(names.len(), 2, "folders must not be mistaken for databases");
+        // Filtering by prefix must match both names, as in the reported case.
+        assert!(dbs.iter().any(|n| n.label.to_lowercase().contains("lc")));
+    }
+
+    #[test]
+    fn reveal_matches_database_and_schema_qualified_table() {
+        let id = Uuid::nil();
+        let db_target = RevealTarget { conn: id, kind: ObjectKind::Database, name: "LC1023".into(), database: Some("LC1023".into()), scrolled: false };
+        assert!(db_target.matches(&TreeNode::new(ObjectKind::Database, "LC1023", ObjPath::db("LC1023"))));
+        assert!(!db_target.matches(&TreeNode::new(ObjectKind::Database, "other", ObjPath::db("other"))));
+
+        // SQL Server table labels are "schema.name"; a plain name must still match.
+        let tbl_target = RevealTarget { conn: id, kind: ObjectKind::Table, name: "orders".into(), database: Some("LC1023".into()), scrolled: false };
+        let qualified = TreeNode::new(ObjectKind::Table, "dbo.orders", ObjPath::db("LC1023").with_schema("dbo").with_name("orders"));
+        assert!(tbl_target.matches(&qualified));
+        assert!(tbl_target.matches(&leaf(ObjectKind::Table, "orders", ObjPath::default().with_name("orders"))));
+        assert!(!tbl_target.matches(&leaf(ObjectKind::View, "orders", ObjPath::default().with_name("orders"))));
+    }
+
+    #[test]
+    fn reveal_ancestors_only_expand_structure() {
+        let id = Uuid::nil();
+        let target = RevealTarget { conn: id, kind: ObjectKind::Table, name: "orders".into(), database: Some("LC1023".into()), scrolled: false };
+        // Structure on the way to the object is expanded.
+        assert!(target.is_ancestor(&TreeNode::folder(FolderKind::Databases, ObjPath::default())));
+        assert!(target.is_ancestor(&TreeNode::new(ObjectKind::Database, "LC1023", ObjPath::db("LC1023"))));
+        assert!(target.is_ancestor(&TreeNode::folder(FolderKind::Tables, ObjPath::db("LC1023"))));
+        // Unrelated databases and leaf objects are left alone.
+        assert!(!target.is_ancestor(&TreeNode::new(ObjectKind::Database, "other", ObjPath::db("other"))));
+        assert!(!target.is_ancestor(&leaf(ObjectKind::Table, "orders", ObjPath::default())));
+        assert!(!target.is_ancestor(&TreeNode::folder(FolderKind::Security, ObjPath::default())));
+    }
+
+    #[test]
+    fn choosing_a_result_clears_filter_and_queues_reveal() {
+        let id = Uuid::nil();
+        let mut sidebar = SidebarState::default();
+        sidebar.filter = "lc".into();
+        sidebar.filter_text = "LC".into();
+        sidebar.results_open = true;
+        sidebar.results_selected = 3;
+        sidebar.choose_result(id, ObjectKind::Database, "LC1023".into(), Some("LC1023".into()));
+        assert!(sidebar.filter.is_empty());
+        assert!(sidebar.filter_text.is_empty());
+        assert!(!sidebar.results_open);
+        assert_eq!(sidebar.results_selected, 0);
+        assert!(sidebar.is_expanded(id, ROOT));
+        let r = sidebar.reveal.as_ref().expect("reveal queued");
+        assert_eq!(r.conn, id);
+        assert_eq!(r.kind, ObjectKind::Database);
+        assert_eq!(r.name, "LC1023");
+        assert!(!r.scrolled);
+    }
+
+    #[test]
+    fn hit_scoring_ranks_prefix_above_contains() {
+        assert!(score_hit("lc", "lc") > score_hit("lc1023", "lc"));
+        assert!(score_hit("lc1023", "lc") > score_hit("my_lc_db", "lc"));
+        assert!(score_hit("my_lc_db", "lc") > score_hit("x", "lc"));
+        assert_eq!(score_hit("lc", "lc"), 1000);
     }
 }
