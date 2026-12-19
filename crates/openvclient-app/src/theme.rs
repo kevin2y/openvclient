@@ -391,6 +391,8 @@ pub fn install(ctx: &egui::Context) {
         s.spacing.button_padding = egui::vec2(10.0, 4.0);
         s.spacing.interact_size.y = 26.0;
         s.spacing.menu_margin = egui::Margin::same(6);
+        // Wide enough for a full Redis key on one line in the tree tooltip.
+        s.spacing.tooltip_width = 700.0;
         // Body stays ≥13 px: dense, but above the 12 px floor.
         s.text_styles.insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
         s.text_styles.insert(TextStyle::Button, FontId::new(13.5, FontFamily::Proportional));

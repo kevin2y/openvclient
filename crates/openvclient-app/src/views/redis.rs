@@ -407,9 +407,23 @@ impl RedisTab {
                 let key_icon_slot = branch_icon_slot + 2.0;
                 let saved_spacing_y = ui.style().spacing.item_spacing.y;
                 let saved_interact_y = ui.style().spacing.interact_size.y;
+                // Selected rows are a solid fill (padding reads clearly), but
+                // the hover row is a thin stroke where a 1px pad is invisible.
+                // `expansion` grows the painted frame on each state without
+                // shifting layout, so give hover/active 1px to match selected.
+                let saved_hover_expansion = ui.style().visuals.widgets.hovered.expansion;
+                let saved_active_expansion = ui.style().visuals.widgets.active.expansion;
                 ui.style_mut().spacing.item_spacing.y = 6.0;
                 ui.style_mut().spacing.interact_size.y = 15.0;
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
+                ui.style_mut().visuals.widgets.hovered.expansion = 1.0;
+                ui.style_mut().visuals.widgets.active.expansion = 1.0;
+                // Hover/active frames expand 1px upward. Without headroom the
+                // first row's top edge is clipped by the scroll viewport, so
+                // shift the whole list down 2px via content margin (does not
+                // affect show_rows' virtual row positioning).
+                egui::ScrollArea::vertical().auto_shrink([false, false])
+                    .content_margin(egui::Margin { top: 2, ..Default::default() })
+                    .show_rows(ui, row_h, rows.len(), |ui, range| {
                     for r in &rows[range] {
                         let available = ui.available_rect_before_wrap();
                         let row_rect = egui::Rect::from_min_size(available.min, egui::vec2(available.width(), row_h));
@@ -443,26 +457,31 @@ impl RedisTab {
                                     toggled = Some((r.prefix.clone(), r.expanded));
                                 }
                             }
-                            align_icon_column(ui, chevron_x, if r.key.is_some() { key_icon_slot } else { branch_icon_slot });
+                            let slot = if r.key.is_some() { key_icon_slot } else { branch_icon_slot };
+                            align_icon_column(ui, chevron_x, slot - 1.0);
+
+                            // Give the name button 1px of horizontal padding on
+                            // each side so its hover/selected frame is not glued
+                            // to the glyphs. The slot above is shortened by the
+                            // same 1px to keep the icon's absolute x unchanged.
+                            ui.style_mut().spacing.button_padding = egui::vec2(1.0, 0.0);
 
                             // Icon and name live in one widget: the only gap is a
                             // single space inside the button, not the default
                             // spacing egui puts between separate widgets.
                             let sel = r.key.as_ref().is_some_and(|k| self.selected.as_deref() == Some(k.key.as_str()));
-                            let (icon, icon_color, name_color, mono, hover) = if let Some(k) = &r.key {
-                                (
-                                    type_icon(&k.key_type),
-                                    type_color(t, &k.key_type),
-                                    t.fg,
-                                    true,
-                                    key_hover_text(&k.key_type, &k.key),
-                                )
+                            let (icon, icon_color, name_color, mono) = if let Some(k) = &r.key {
+                                (type_icon(&k.key_type), type_color(t, &k.key_type), t.fg, true)
                             } else {
                                 let g = if r.expanded { ICON_FOLDER_OPEN } else { ICON_FOLDER };
-                                (g, t.muted_fg, t.muted_fg, false, r.full_key.clone())
+                                (g, t.muted_fg, t.muted_fg, false)
                             };
                             let mut job = egui::text::LayoutJob::default();
-                            let icon_fmt = egui::TextFormat { font_id: egui::FontId::proportional(13.5), color: icon_color, ..Default::default() };
+                            let icon_fmt = egui::TextFormat {
+                                font_id: egui::FontId::proportional(13.5),
+                                color: icon_color,
+                                ..Default::default()
+                            };
                             job.append(&String::from(icon), 0.0, icon_fmt.clone());
                             job.append(" ", 0.0, icon_fmt);
                             let name_fmt = egui::TextFormat {
@@ -470,11 +489,16 @@ impl RedisTab {
                                 color: name_color,
                                 ..Default::default()
                             };
-                            // Just the segment is shown; hover carries the type
-                            // and the complete key, also shown in the value pane.
+                            // Just the segment is shown; hovering reveals the
+                            // type plus the complete key (also in the value pane).
                             job.append(&r.label, 0.0, name_fmt);
-                            let resp = ui.add(egui::Button::selectable(sel, job).truncate());
-                            if resp.on_hover_text(hover).clicked() {
+                            let hover = if let Some(k) = &r.key {
+                                key_hover_text(&k.key_type, &k.key)
+                            } else {
+                                r.full_key.clone()
+                            };
+                            let resp = ui.add(egui::Button::selectable(sel, job).truncate()).on_hover_text(hover);
+                            if resp.clicked() {
                                 if let Some(k) = &r.key {
                                     clicked = Some(k.key.clone());
                                 } else if r.has_children && !force_open {
@@ -495,6 +519,8 @@ impl RedisTab {
                 });
                 ui.style_mut().spacing.item_spacing.y = saved_spacing_y;
                 ui.style_mut().spacing.interact_size.y = saved_interact_y;
+                ui.style_mut().visuals.widgets.hovered.expansion = saved_hover_expansion;
+                ui.style_mut().visuals.widgets.active.expansion = saved_active_expansion;
                 if let Some((prefix, was_open)) = toggled {
                     if was_open {
                         self.expanded.remove(&prefix);
@@ -828,7 +854,7 @@ fn type_color(t: &theme::Tokens, ty: &str) -> egui::Color32 {
 }
 
 /// A small icon standing in for the type badge, drawn at the same size as the
-/// folder icon. Shape distinguishes the types; colour and hover text reinforce.
+/// folder icon. Shape distinguishes the types; colour reinforces them.
 fn type_icon(ty: &str) -> egui_material_icons::MaterialIcon {
     match ty {
         "string" => ICON_TEXT_FIELDS,
@@ -841,6 +867,12 @@ fn type_icon(ty: &str) -> egui_material_icons::MaterialIcon {
     }
 }
 
+/// Hover text puts the full type name ahead of the complete key, since the
+/// row itself only shows the last segment.
+fn key_hover_text(ty: &str, full_key: &str) -> String {
+    format!("{ty}  {full_key}")
+}
+
 /// Pin the icon to the same column on every row. egui does not advance the
 /// cursor for an empty chevron slot, so leaf rows need the space added back.
 fn align_icon_column(ui: &mut egui::Ui, chevron_x: f32, slot: f32) {
@@ -848,12 +880,6 @@ fn align_icon_column(ui: &mut egui::Ui, chevron_x: f32, slot: f32) {
     if gap > 0.0 {
         ui.add_space(gap);
     }
-}
-
-/// Hover text puts the full type name ahead of the complete key, since the
-/// row itself only shows the last segment.
-fn key_hover_text(ty: &str, full_key: &str) -> String {
-    format!("{ty}  {full_key}")
 }
 
 /// A branch of the `:`-delimited key tree. `segment` is one path component;
@@ -1008,6 +1034,12 @@ mod tests {
     }
 
     #[test]
+    fn hover_text_leads_with_the_type_then_the_full_key() {
+        assert_eq!(key_hover_text("hash", "user:1:profile"), "hash  user:1:profile");
+        assert_eq!(key_hover_text("string", "plain"), "string  plain");
+    }
+
+    #[test]
     fn leaves_show_only_their_segment_and_branches_are_collapsible() {
         let roots = build_key_tree(&[key("user:1:profile"), key("user:2:profile")]);
         let mut expanded = HashSet::new();
@@ -1059,12 +1091,6 @@ mod tests {
         assert_eq!(seen[2], ("x", vec![true, true]));
         assert_eq!(seen[4], ("x", vec![true, false]));
         assert_eq!(seen[6], ("y", vec![false]));
-    }
-
-    #[test]
-    fn hover_text_leads_with_the_type_then_the_full_key() {
-        assert_eq!(key_hover_text("hash", "user:1:profile"), "hash  user:1:profile");
-        assert_eq!(key_hover_text("string", "plain"), "string  plain");
     }
 
     #[test]
