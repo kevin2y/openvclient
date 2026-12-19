@@ -18,6 +18,147 @@ use crate::theme::{self, ico};
 use crate::widgets::grid::{Grid, GridEvent, GridState, Overlay, detail_window};
 use crate::widgets::sqledit::{EditorState, sql_editor};
 
+use file_encoding::FileEncoding;
+
+/// Text-file decoding for Open/Save. `read_to_string` rejects any byte stream
+/// that isn't UTF-8, which breaks `.sql` files saved by Chinese Windows tools
+/// (GBK / CP936) and UTF-16 files with a BOM. Detect those up front and remember
+/// the source encoding so Save writes the file back in the same shape.
+mod file_encoding {
+    use encoding_rs::{Encoding, GBK, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum FileEncoding {
+        Utf8,
+        Utf8Bom,
+        Utf16Le,
+        Utf16Be,
+        Gbk,
+        Windows1252,
+    }
+
+    impl Default for FileEncoding {
+        fn default() -> Self {
+            Self::Utf8
+        }
+    }
+
+    impl FileEncoding {
+        fn encoding(self) -> &'static Encoding {
+            match self {
+                Self::Utf8 | Self::Utf8Bom => UTF_8,
+                Self::Utf16Le => UTF_16LE,
+                Self::Utf16Be => UTF_16BE,
+                Self::Gbk => GBK,
+                Self::Windows1252 => WINDOWS_1252,
+            }
+        }
+
+        fn bom(self) -> &'static [u8] {
+            match self {
+                Self::Utf8Bom => &[0xEF, 0xBB, 0xBF],
+                Self::Utf16Le => &[0xFF, 0xFE],
+                Self::Utf16Be => &[0xFE, 0xFF],
+                _ => &[],
+            }
+        }
+
+        /// Encode the editor text back in the file's original encoding.
+        pub(super) fn encode(self, text: &str) -> Vec<u8> {
+            // encoding_rs::UTF_16LE/BE::encode() emits ASCII when given an
+            // &str whose lifetime it can borrow, so build UTF-16 explicitly
+            // with the standard library to guarantee correct byte output.
+            if matches!(self, Self::Utf16Le | Self::Utf16Be) {
+                let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+                bytes.extend_from_slice(self.bom());
+                for unit in text.encode_utf16() {
+                    let pair = if self == Self::Utf16Le { unit.to_le_bytes() } else { unit.to_be_bytes() };
+                    bytes.extend_from_slice(&pair);
+                }
+                return bytes;
+            }
+            let (body, _, _) = self.encoding().encode(text);
+            let mut bytes = Vec::with_capacity(self.bom().len() + body.len());
+            bytes.extend_from_slice(self.bom());
+            bytes.extend_from_slice(&body);
+            bytes
+        }
+    }
+
+    /// Decode a file's raw bytes, returning the text and the encoding to use
+    /// when saving it back. BOMs take priority, then strict UTF-8, then GBK
+    /// (the default Chinese Windows ANSI code page), then windows-1252.
+    pub(super) fn decode(bytes: &[u8]) -> (String, FileEncoding) {
+        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            let (text, _, _) = UTF_8.decode(&bytes[3..]);
+            return (text.into_owned(), FileEncoding::Utf8Bom);
+        }
+        if bytes.starts_with(&[0xFF, 0xFE]) {
+            let (text, _, _) = UTF_16LE.decode(&bytes[2..]);
+            return (text.into_owned(), FileEncoding::Utf16Le);
+        }
+        if bytes.starts_with(&[0xFE, 0xFF]) {
+            let (text, _, _) = UTF_16BE.decode(&bytes[2..]);
+            return (text.into_owned(), FileEncoding::Utf16Be);
+        }
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return (text.to_owned(), FileEncoding::Utf8);
+        }
+        let (gbk, _, gbk_errors) = GBK.decode(bytes);
+        if !gbk_errors {
+            return (gbk.into_owned(), FileEncoding::Gbk);
+        }
+        let (western, _, _) = WINDOWS_1252.decode(bytes);
+        (western.into_owned(), FileEncoding::Windows1252)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn gbk_chinese_round_trips() {
+            // "卡点:预览之后，MCP 的 " — bytes from a real GBK-saved file.
+            let bytes: &[u8] = &[0xBF, 0xA8, 0xB5, 0xE3, 0x3A, 0xD4, 0xA4, 0xC0, 0xC0, 0xD6, 0xAE, 0xBA, 0xF3, 0xA3, 0xAC, 0x4D, 0x43, 0x50, 0x20, 0xB5, 0xC4, 0x20];
+            let (text, enc) = decode(bytes);
+            assert_eq!(enc, FileEncoding::Gbk);
+            assert_eq!(text, "卡点:预览之后，MCP 的 ");
+            assert_eq!(enc.encode(&text), bytes);
+        }
+
+        #[test]
+        fn utf8_is_kept_without_bom() {
+            let bytes = "SELECT 名字 FROM t;".as_bytes();
+            let (text, enc) = decode(bytes);
+            assert_eq!(enc, FileEncoding::Utf8);
+            assert_eq!(text, "SELECT 名字 FROM t;");
+            assert_eq!(enc.encode(&text), bytes);
+        }
+
+        #[test]
+        fn utf8_bom_is_stripped_and_restored() {
+            let mut bytes = vec![0xEF, 0xBB, 0xBF];
+            bytes.extend_from_slice("SELECT 1;".as_bytes());
+            let (text, enc) = decode(&bytes);
+            assert_eq!(enc, FileEncoding::Utf8Bom);
+            assert_eq!(text, "SELECT 1;");
+            assert_eq!(enc.encode(&text), bytes);
+        }
+
+        #[test]
+        fn utf16_bom_round_trips() {
+            for (bom, target) in [(&[0xFF, 0xFE][..], FileEncoding::Utf16Le), (&[0xFE, 0xFF][..], FileEncoding::Utf16Be)] {
+                let bytes = target.encode("SELECT '中文';");
+                assert!(bytes.starts_with(bom));
+                let (text, detected) = decode(&bytes);
+                assert_eq!(text, "SELECT '中文';");
+                assert_eq!(detected, target);
+                assert_eq!(detected.encode(&text), bytes);
+            }
+        }
+    }
+}
+
 enum Console {
     Opening(Job<Result<Arc<dyn SqlConsole>>>),
     Ready(Arc<dyn SqlConsole>),
@@ -69,6 +210,8 @@ pub struct SqlTab {
     /// editor, so the live values would be gone by then.
     last_cursor: Option<usize>,
     last_selection: Option<(usize, usize)>,
+    /// Encoding of the opened file; Save writes it back in the same encoding.
+    file_encoding: FileEncoding,
 }
 
 impl SqlTab {
@@ -92,6 +235,7 @@ impl SqlTab {
             database,
             text,
             file: None,
+            file_encoding: FileEncoding::default(),
             console,
             dialect,
             run: None,
@@ -449,10 +593,12 @@ impl SqlTab {
             if ui.button(String::from(ICON_FILE_OPEN)).on_hover_text("Open .sql file").clicked()
                 && let Some(p) = rfd::FileDialog::new().add_filter("SQL", &["sql", "txt"]).pick_file()
             {
-                match std::fs::read_to_string(&p) {
-                    Ok(s) => {
-                        self.text = s;
+                match std::fs::read(&p) {
+                    Ok(bytes) => {
+                        let (text, encoding) = file_encoding::decode(&bytes);
+                        self.text = text;
                         self.file = Some(p);
+                        self.file_encoding = encoding;
                         self.dirty = false;
                     }
                     Err(e) => cx.toasts.error_text("Could not open file", e.to_string()),
@@ -595,15 +741,19 @@ impl SqlTab {
     }
 
     fn save(&mut self, cx: &mut AppCtx, ask: bool) {
-        let path = match (&self.file, ask) {
-            (Some(p), false) => Some(p.clone()),
-            _ => rfd::FileDialog::new().add_filter("SQL", &["sql"]).set_file_name("query.sql").save_file(),
+        // Re-saving an opened file keeps its encoding (e.g. GBK). A brand-new
+        // Save As gets plain UTF-8.
+        let (path, encoding) = match (&self.file, ask) {
+            (Some(p), false) => (Some(p.clone()), self.file_encoding),
+            _ => (rfd::FileDialog::new().add_filter("SQL", &["sql"]).set_file_name("query.sql").save_file(), FileEncoding::Utf8),
         };
         if let Some(p) = path {
-            match std::fs::write(&p, &self.text) {
+            let bytes = encoding.encode(&self.text);
+            match std::fs::write(&p, bytes) {
                 Ok(()) => {
                     cx.toasts.ok(format!("Saved {}", p.display()));
                     self.file = Some(p);
+                    self.file_encoding = encoding;
                     self.dirty = false;
                 }
                 Err(e) => cx.toasts.error_text("Could not save", e.to_string()),

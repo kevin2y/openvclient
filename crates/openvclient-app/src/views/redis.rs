@@ -1,5 +1,7 @@
 //! Redis key browser, value editor, console and server views.
 
+use std::collections::HashSet;
+
 use egui::{Key, RichText};
 use egui_material_icons::icons::*;
 use openvclient_core::Result;
@@ -26,6 +28,12 @@ pub struct RedisTab {
     pattern: String,
     type_filter: Option<&'static str>,
     keys: Vec<KeyEntry>,
+    /// Show keys as a `:`-delimited tree instead of a flat list.
+    tree_view: bool,
+    /// Colon prefixes whose children are currently visible in the tree.
+    expanded: HashSet<String>,
+    /// Whether the current scan result has seeded its root nodes.
+    tree_init: bool,
     cursor: u64,
     scanned_once: bool,
     scan: Option<Job<Result<ScanPage>>>,
@@ -61,6 +69,9 @@ impl RedisTab {
             pattern: "*".into(),
             type_filter: None,
             keys: Vec::new(),
+            tree_view: true,
+            expanded: HashSet::new(),
+            tree_init: false,
             cursor: 0,
             scanned_once: false,
             scan: None,
@@ -93,6 +104,7 @@ impl RedisTab {
         if reset {
             self.keys.clear();
             self.cursor = 0;
+            self.tree_init = false;
         }
         let (db, cur, pat, tf) = (self.db, self.cursor, self.pattern.clone(), self.type_filter);
         self.scan = Some(cx.bg.spawn("SCAN", async move { s.scan(db, cur, &pat, 1000, tf).await }));
@@ -167,6 +179,8 @@ impl RedisTab {
                     if ui.selectable_value(&mut self.db, i, format!("db{i}")).clicked() {
                         self.selected = None;
                         self.detail = None;
+                        self.expanded.clear();
+                        self.tree_init = false;
                         self.scan(cx, true);
                     }
                 }
@@ -316,6 +330,10 @@ impl RedisTab {
                 if ui.button(String::from(ICON_ADD)).on_hover_text("New key").clicked() {
                     self.new_key = Some((String::new(), "string", String::new(), String::new(), String::new()));
                 }
+                let (view_icon, view_tip) = if self.tree_view { (ICON_VIEW_LIST, "Flat list: show keys in one list") } else { (ICON_ACCOUNT_TREE, "Tree: split keys on ':'") };
+                if ui.button(String::from(view_icon)).on_hover_text(view_tip).clicked() {
+                    self.tree_view = !self.tree_view;
+                }
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{} keys loaded", self.keys.len())).small().color(t.muted_fg));
@@ -351,23 +369,87 @@ impl RedisTab {
                     }
                 });
             }
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 22.0, keys.len(), |ui, range| {
-                for k in &keys[range] {
-                    ui.horizontal(|ui| {
-                        // Fixed badge column so key names line up.
-                        ui.allocate_ui_with_layout(egui::vec2(58.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            theme::badge(ui, &k.key_type, type_color(t, &k.key_type));
-                        });
-                        let sel = self.selected.as_deref() == Some(k.key.as_str());
-                        if ui.add(egui::Button::selectable(sel, RichText::new(&k.key).monospace()).truncate()).clicked() {
-                            clicked = Some(k.key.clone());
-                        }
-                        if let Some(ttl) = k.ttl {
-                            ui.label(RichText::new(format!("{ttl}s")).small().color(t.muted_fg)).on_hover_text("Seconds until expiry");
-                        }
-                    });
+            let mut toggled = None;
+            if self.tree_view {
+                let roots = build_key_tree(&keys);
+                if !self.tree_init {
+                    // Open the top level so the structure is visible immediately.
+                    for n in &roots {
+                        self.expanded.insert(n.prefix.clone());
+                    }
+                    self.tree_init = true;
                 }
-            });
+                // While filtering, open every branch so no match stays hidden.
+                let force_open = !f.is_empty();
+                let mut rows = Vec::new();
+                flatten_key_tree(&roots, 0, &self.expanded, force_open, &mut rows);
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 22.0, rows.len(), |ui, range| {
+                    for r in &rows[range] {
+                        ui.horizontal(|ui| {
+                            ui.add_space(r.depth as f32 * 14.0);
+                            if r.has_children {
+                                let g = if r.expanded { ICON_EXPAND_MORE } else { ICON_CHEVRON_RIGHT };
+                                if ui.small_button(String::from(g)).on_hover_text(if r.expanded { "Collapse" } else { "Expand" }).clicked() && !force_open {
+                                    toggled = Some((r.prefix.clone(), r.expanded));
+                                }
+                            } else {
+                                ui.add_space(16.0);
+                            }
+                            if let Some(k) = &r.key {
+                                // Same fixed badge column as the flat list, so names align.
+                                ui.allocate_ui_with_layout(egui::vec2(58.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    theme::badge(ui, &k.key_type, type_color(t, &k.key_type));
+                                });
+                            } else {
+                                let g = if r.expanded { ICON_FOLDER_OPEN } else { ICON_FOLDER };
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(String::from(g)).color(t.muted_fg));
+                                ui.add_space(40.0);
+                            }
+                            let sel = r.key.as_ref().is_some_and(|k| self.selected.as_deref() == Some(k.key.as_str()));
+                            // A leaf shows the complete key; a branch shows only its segment.
+                            let label = if r.key.is_some() { RichText::new(&r.label).monospace() } else { RichText::new(&r.label).color(t.muted_fg) };
+                            if ui.add(egui::Button::selectable(sel, label).truncate()).on_hover_text(r.label.as_str()).clicked() {
+                                if let Some(k) = &r.key {
+                                    clicked = Some(k.key.clone());
+                                } else if r.has_children && !force_open {
+                                    toggled = Some((r.prefix.clone(), r.expanded));
+                                }
+                            }
+                            if r.has_children {
+                                ui.label(RichText::new(r.count.to_string()).small().color(t.muted_fg)).on_hover_text("Keys in this branch");
+                            } else if let Some(ttl) = r.key.as_ref().and_then(|k| k.ttl) {
+                                ui.label(RichText::new(format!("{ttl}s")).small().color(t.muted_fg)).on_hover_text("Seconds until expiry");
+                            }
+                        });
+                    }
+                });
+                if let Some((prefix, was_open)) = toggled {
+                    if was_open {
+                        self.expanded.remove(&prefix);
+                    } else {
+                        self.expanded.insert(prefix);
+                    }
+                }
+            } else {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 22.0, keys.len(), |ui, range| {
+                    for k in &keys[range] {
+                        ui.horizontal(|ui| {
+                            // Fixed badge column so key names line up.
+                            ui.allocate_ui_with_layout(egui::vec2(58.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                theme::badge(ui, &k.key_type, type_color(t, &k.key_type));
+                            });
+                            let sel = self.selected.as_deref() == Some(k.key.as_str());
+                            if ui.add(egui::Button::selectable(sel, RichText::new(&k.key).monospace()).truncate()).clicked() {
+                                clicked = Some(k.key.clone());
+                            }
+                            if let Some(ttl) = k.ttl {
+                                ui.label(RichText::new(format!("{ttl}s")).small().color(t.muted_fg)).on_hover_text("Seconds until expiry");
+                            }
+                        });
+                    }
+                });
+            }
             if let Some(k) = clicked {
                 self.selected = Some(k.clone());
                 self.detail = None;
@@ -671,5 +753,156 @@ fn type_color(t: &theme::Tokens, ty: &str) -> egui::Color32 {
         "list" => t.warning,
         "set" | "zset" => t.ring,
         _ => t.muted_fg,
+    }
+}
+
+/// A branch of the `:`-delimited key tree. `segment` is one path component;
+/// `prefix` is the colon-joined path to this node and is its expansion id.
+/// `key` is present when a real Redis key exists at exactly this prefix, so a
+/// key that is also a parent (`user` and `user:1`) stays selectable.
+#[derive(Clone, Debug)]
+struct KeyTreeNode {
+    segment: String,
+    prefix: String,
+    key: Option<KeyEntry>,
+    children: Vec<KeyTreeNode>,
+    /// Keys at or below this node, shown as a count on branch rows.
+    count: usize,
+}
+
+/// One visible row after flattening the tree according to expansion state.
+struct KeyTreeRow {
+    depth: usize,
+    /// Full key path for a leaf/key-bearing row, bare segment for a branch.
+    label: String,
+    prefix: String,
+    has_children: bool,
+    expanded: bool,
+    key: Option<KeyEntry>,
+    count: usize,
+}
+
+/// Group flat keys into a tree by splitting each key on `:`.
+fn build_key_tree(keys: &[KeyEntry]) -> Vec<KeyTreeNode> {
+    let mut roots: Vec<KeyTreeNode> = Vec::new();
+    for k in keys {
+        let segments: Vec<&str> = k.key.split(':').collect();
+        let mut level = &mut roots;
+        let mut prefix = String::new();
+        for (i, seg) in segments.iter().enumerate() {
+            if i > 0 {
+                prefix.push(':');
+            }
+            prefix.push_str(seg);
+            let idx = match level.iter().position(|n| n.segment == *seg) {
+                Some(i) => i,
+                None => {
+                    level.push(KeyTreeNode { segment: (*seg).to_string(), prefix: prefix.clone(), key: None, children: Vec::new(), count: 0 });
+                    level.len() - 1
+                }
+            };
+            if i + 1 == segments.len() {
+                level[idx].key = Some(k.clone());
+            }
+            level = &mut level[idx].children;
+        }
+    }
+    finalize_key_tree(&mut roots);
+    roots
+}
+
+/// Sort branches and precompute subtree counts (post-order).
+fn finalize_key_tree(nodes: &mut [KeyTreeNode]) {
+    for n in nodes.iter_mut() {
+        finalize_key_tree(&mut n.children);
+        n.count = usize::from(n.key.is_some()) + n.children.iter().map(|c| c.count).sum::<usize>();
+    }
+    nodes.sort_by(|a, b| a.segment.cmp(&b.segment));
+}
+
+/// Expand the visible part of the tree into flat rows for `show_rows`.
+/// `force_open` is used while filtering so every matching branch is visible.
+fn flatten_key_tree(nodes: &[KeyTreeNode], depth: usize, expanded: &HashSet<String>, force_open: bool, out: &mut Vec<KeyTreeRow>) {
+    for n in nodes {
+        let has_children = !n.children.is_empty();
+        let open = force_open || expanded.contains(&n.prefix);
+        // Branches show just their segment; leaves carry the complete key.
+        // An empty segment (from `a::b`) needs a visible placeholder.
+        let label = match &n.key {
+            Some(k) => k.key.clone(),
+            None if n.segment.is_empty() => "(empty)".to_string(),
+            None => n.segment.clone(),
+        };
+        out.push(KeyTreeRow { depth, label, prefix: n.prefix.clone(), has_children, expanded: open, key: n.key.clone(), count: n.count });
+        if has_children && open {
+            flatten_key_tree(&n.children, depth + 1, expanded, force_open, out);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(name: &str) -> KeyEntry {
+        KeyEntry { key: name.into(), key_type: "string".into(), ttl: None }
+    }
+
+    fn labels(rows: &[KeyTreeRow]) -> Vec<String> {
+        rows.iter().map(|r| format!("{}{}{}", "  ".repeat(r.depth), if r.has_children { "+ " } else { "- " }, r.label)).collect()
+    }
+
+    #[test]
+    fn keys_are_grouped_by_colon_segments() {
+        let keys = vec![key("user:1:profile"), key("user:1:settings"), key("user:2:profile"), key("session:abc")];
+        let roots = build_key_tree(&keys);
+        let all = roots.iter().map(|n| n.prefix.clone()).collect::<Vec<_>>();
+        assert_eq!(all, vec!["session", "user"]);
+
+        let user = &roots[1];
+        assert_eq!(user.count, 3);
+        assert_eq!(user.children.iter().map(|c| c.prefix.as_str()).collect::<Vec<_>>(), vec!["user:1", "user:2"]);
+        assert_eq!(user.children[0].children[0].key.as_ref().unwrap().key, "user:1:profile");
+    }
+
+    #[test]
+    fn a_key_that_is_also_a_prefix_stays_selectable() {
+        let roots = build_key_tree(&[key("user"), key("user:1"), key("user:2")]);
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].key.as_ref().unwrap().key, "user");
+        assert_eq!(roots[0].count, 3);
+    }
+
+    #[test]
+    fn leaves_show_full_path_and_branches_are_collapsible() {
+        let roots = build_key_tree(&[key("user:1:profile"), key("user:2:profile")]);
+        let mut expanded = HashSet::new();
+        expanded.insert("user".to_string());
+        expanded.insert("user:1".to_string());
+
+        let mut rows = Vec::new();
+        flatten_key_tree(&roots, 0, &expanded, false, &mut rows);
+        assert_eq!(labels(&rows), vec!["+ user", "  + 1", "    - user:1:profile", "  + 2"]);
+
+        // Collapsing the root hides every descendant.
+        expanded.clear();
+        rows.clear();
+        flatten_key_tree(&roots, 0, &expanded, false, &mut rows);
+        assert_eq!(labels(&rows), vec!["+ user"]);
+
+        // Filtering opens all branches so a match is never hidden.
+        rows.clear();
+        flatten_key_tree(&roots, 0, &expanded, true, &mut rows);
+        assert_eq!(labels(&rows).len(), 5);
+    }
+
+    #[test]
+    fn uncolonized_keys_and_empty_segments_are_preserved() {
+        let roots = build_key_tree(&[key("plain"), key("a::b")]);
+        let mut expanded: HashSet<String> = roots.iter().map(|n| n.prefix.clone()).collect();
+        expanded.insert("a:".to_string());
+        let mut rows = Vec::new();
+        flatten_key_tree(&roots, 0, &expanded, false, &mut rows);
+        assert_eq!(labels(&rows), vec!["+ a", "  + (empty)", "    - a::b", "- plain"]);
     }
 }

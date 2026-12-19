@@ -4571,6 +4571,7 @@ dependencies = [
  "egui_kittest",
  "egui_material_icons",
  "egui_tiles",
+ "encoding_rs",
  "getrandom 0.4.3",
  "image",
  "keyring",
