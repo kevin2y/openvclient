@@ -312,6 +312,8 @@ impl RedisTab {
     fn keys_ui(&mut self, ui: &mut egui::Ui, cx: &mut AppCtx, t: &theme::Tokens, tab_id: u64) {
         let avail = ui.available_width();
         egui::Panel::left(egui::Id::unique(("rkeys", tab_id))).resizable(true).default_size(avail * 0.4).show(ui, |ui| {
+            let f = self.key_filter.to_lowercase();
+            let keys: Vec<KeyEntry> = self.keys.iter().filter(|k| f.is_empty() || k.key.to_lowercase().contains(&f)).cloned().collect();
             ui.horizontal(|ui| {
                 let r = ui.add(egui::TextEdit::singleline(&mut self.pattern).hint_text("MATCH pattern, e.g. user:*").font(egui::TextStyle::Monospace).desired_width(ui.available_width() - 120.0));
                 if (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))) | ui.button(ico(ICON_SEARCH, "Scan")).clicked() {
@@ -334,6 +336,17 @@ impl RedisTab {
                 if ui.button(String::from(view_icon)).on_hover_text(view_tip).clicked() {
                     self.tree_view = !self.tree_view;
                 }
+                if self.tree_view {
+                    if ui.button(String::from(ICON_EXPAND_ALL)).on_hover_text("Expand all branches").clicked() {
+                        let roots = build_key_tree(&keys);
+                        let mut all = HashSet::new();
+                        collect_branch_prefixes(&roots, &mut all);
+                        self.expanded = all;
+                    }
+                    if ui.button(String::from(ICON_EXPAND_LESS)).on_hover_text("Collapse all branches").clicked() {
+                        self.expanded.clear();
+                    }
+                }
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{} keys loaded", self.keys.len())).small().color(t.muted_fg));
@@ -346,8 +359,6 @@ impl RedisTab {
                 }
             });
             ui.separator();
-            let f = self.key_filter.to_lowercase();
-            let keys: Vec<KeyEntry> = self.keys.iter().filter(|k| f.is_empty() || k.key.to_lowercase().contains(&f)).cloned().collect();
             let mut clicked = None;
             // A clear empty state with a way forward, instead of a blank list.
             if keys.is_empty() && self.scan.is_none() && self.scanned_once {
@@ -382,48 +393,108 @@ impl RedisTab {
                 // While filtering, open every branch so no match stays hidden.
                 let force_open = !f.is_empty();
                 let mut rows = Vec::new();
-                flatten_key_tree(&roots, 0, &self.expanded, force_open, &mut rows);
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 22.0, rows.len(), |ui, range| {
+                flatten_key_tree(&roots, 0, &self.expanded, force_open, &mut rows, &[]);
+                // Row pitch = button min height (`interact_size.y`, 20px by
+                // default) + `item_spacing.y` (6px in the theme). Lower the
+                // button to 16px (the font's line-height floor) and use a
+                // 6px gap for a 22px pitch — `show_rows` computes the same
+                // `row_h + spacing.y`, then restore both styles afterwards.
+                let row_h = 16.0;
+                let indent = 12.0;
+                // The type glyphs sit a little further left inside their cell
+                // than the folder glyph, so key rows get 2px more lead-in.
+                let branch_icon_slot = 11.0;
+                let key_icon_slot = branch_icon_slot + 2.0;
+                let saved_spacing_y = ui.style().spacing.item_spacing.y;
+                let saved_interact_y = ui.style().spacing.interact_size.y;
+                ui.style_mut().spacing.item_spacing.y = 6.0;
+                ui.style_mut().spacing.interact_size.y = 15.0;
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
                     for r in &rows[range] {
+                        let available = ui.available_rect_before_wrap();
+                        let row_rect = egui::Rect::from_min_size(available.min, egui::vec2(available.width(), row_h));
                         ui.horizontal(|ui| {
-                            ui.add_space(r.depth as f32 * 14.0);
+                            // Trim the button chrome in this row only, so the
+                            // chevron sits close to the icon and icons align.
+                            ui.style_mut().spacing.button_padding = egui::vec2(0.0, 0.0);
+                            ui.style_mut().spacing.item_spacing = egui::vec2(0.0, 0.0);
+                            // Thin vertical guides carry the hierarchy without
+                            // extra indentation or noisy text separators.
+                            for (level, &has_next) in r.guides.iter().enumerate() {
+                                if has_next {
+                                    let x = row_rect.left() + 5.0 + level as f32 * indent;
+                                    ui.painter().line_segment(
+                                        [egui::pos2(x, row_rect.top()), egui::pos2(x, row_rect.bottom())],
+                                        egui::Stroke::new(1.0, t.border),
+                                    );
+                                }
+                            }
+                            ui.add_space(r.depth as f32 * indent);
+
+                            // Chevron without a button frame: just the glyph.
+                            // The following icon is pinned to a fixed column,
+                            // because an empty slot would not advance egui's
+                            // cursor and leaf icons would shift one column left.
+                            let chevron_x = ui.cursor().min.x;
                             if r.has_children {
                                 let g = if r.expanded { ICON_EXPAND_MORE } else { ICON_CHEVRON_RIGHT };
-                                if ui.small_button(String::from(g)).on_hover_text(if r.expanded { "Collapse" } else { "Expand" }).clicked() && !force_open {
+                                let btn = egui::Button::new(String::from(g)).small().frame(false);
+                                if ui.add(btn).on_hover_text(if r.expanded { "Collapse" } else { "Expand" }).clicked() && !force_open {
                                     toggled = Some((r.prefix.clone(), r.expanded));
                                 }
-                            } else {
-                                ui.add_space(16.0);
                             }
-                            if let Some(k) = &r.key {
-                                // Same fixed badge column as the flat list, so names align.
-                                ui.allocate_ui_with_layout(egui::vec2(58.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                    theme::badge(ui, &k.key_type, type_color(t, &k.key_type));
-                                });
+                            align_icon_column(ui, chevron_x, if r.key.is_some() { key_icon_slot } else { branch_icon_slot });
+
+                            // Icon and name live in one widget: the only gap is a
+                            // single space inside the button, not the default
+                            // spacing egui puts between separate widgets.
+                            let sel = r.key.as_ref().is_some_and(|k| self.selected.as_deref() == Some(k.key.as_str()));
+                            let (icon, icon_color, name_color, mono, hover) = if let Some(k) = &r.key {
+                                (
+                                    type_icon(&k.key_type),
+                                    type_color(t, &k.key_type),
+                                    t.fg,
+                                    true,
+                                    key_hover_text(&k.key_type, &k.key),
+                                )
                             } else {
                                 let g = if r.expanded { ICON_FOLDER_OPEN } else { ICON_FOLDER };
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(String::from(g)).color(t.muted_fg));
-                                ui.add_space(40.0);
-                            }
-                            let sel = r.key.as_ref().is_some_and(|k| self.selected.as_deref() == Some(k.key.as_str()));
-                            // A leaf shows the complete key; a branch shows only its segment.
-                            let label = if r.key.is_some() { RichText::new(&r.label).monospace() } else { RichText::new(&r.label).color(t.muted_fg) };
-                            if ui.add(egui::Button::selectable(sel, label).truncate()).on_hover_text(r.label.as_str()).clicked() {
+                                (g, t.muted_fg, t.muted_fg, false, r.full_key.clone())
+                            };
+                            let mut job = egui::text::LayoutJob::default();
+                            let icon_fmt = egui::TextFormat { font_id: egui::FontId::proportional(13.5), color: icon_color, ..Default::default() };
+                            job.append(&String::from(icon), 0.0, icon_fmt.clone());
+                            job.append(" ", 0.0, icon_fmt);
+                            let name_fmt = egui::TextFormat {
+                                font_id: if mono { egui::FontId::monospace(13.0) } else { egui::FontId::proportional(13.5) },
+                                color: name_color,
+                                ..Default::default()
+                            };
+                            // Just the segment is shown; hover carries the type
+                            // and the complete key, also shown in the value pane.
+                            job.append(&r.label, 0.0, name_fmt);
+                            let resp = ui.add(egui::Button::selectable(sel, job).truncate());
+                            if resp.on_hover_text(hover).clicked() {
                                 if let Some(k) = &r.key {
                                     clicked = Some(k.key.clone());
                                 } else if r.has_children && !force_open {
                                     toggled = Some((r.prefix.clone(), r.expanded));
                                 }
                             }
+                            // Item spacing is zero in this row, so give the
+                            // trailing count/TTL a little air explicitly.
+                            ui.add_space(6.0);
                             if r.has_children {
-                                ui.label(RichText::new(r.count.to_string()).small().color(t.muted_fg)).on_hover_text("Keys in this branch");
+                                ui.label(RichText::new(r.count.to_string()).small().color(t.muted_fg))
+                                    .on_hover_text(format!("{} keys in this branch", r.count));
                             } else if let Some(ttl) = r.key.as_ref().and_then(|k| k.ttl) {
                                 ui.label(RichText::new(format!("{ttl}s")).small().color(t.muted_fg)).on_hover_text("Seconds until expiry");
                             }
                         });
                     }
                 });
+                ui.style_mut().spacing.item_spacing.y = saved_spacing_y;
+                ui.style_mut().spacing.interact_size.y = saved_interact_y;
                 if let Some((prefix, was_open)) = toggled {
                     if was_open {
                         self.expanded.remove(&prefix);
@@ -756,6 +827,35 @@ fn type_color(t: &theme::Tokens, ty: &str) -> egui::Color32 {
     }
 }
 
+/// A small icon standing in for the type badge, drawn at the same size as the
+/// folder icon. Shape distinguishes the types; colour and hover text reinforce.
+fn type_icon(ty: &str) -> egui_material_icons::MaterialIcon {
+    match ty {
+        "string" => ICON_TEXT_FIELDS,
+        "hash" => ICON_TABLE_CHART,
+        "list" => ICON_VIEW_LIST,
+        "set" => ICON_FORMAT_LIST_BULLETED,
+        "zset" => ICON_FORMAT_LIST_NUMBERED,
+        "stream" => ICON_VIEW_STREAM,
+        _ => ICON_DATA_OBJECT,
+    }
+}
+
+/// Pin the icon to the same column on every row. egui does not advance the
+/// cursor for an empty chevron slot, so leaf rows need the space added back.
+fn align_icon_column(ui: &mut egui::Ui, chevron_x: f32, slot: f32) {
+    let gap = chevron_x + slot - ui.cursor().min.x;
+    if gap > 0.0 {
+        ui.add_space(gap);
+    }
+}
+
+/// Hover text puts the full type name ahead of the complete key, since the
+/// row itself only shows the last segment.
+fn key_hover_text(ty: &str, full_key: &str) -> String {
+    format!("{ty}  {full_key}")
+}
+
 /// A branch of the `:`-delimited key tree. `segment` is one path component;
 /// `prefix` is the colon-joined path to this node and is its expansion id.
 /// `key` is present when a real Redis key exists at exactly this prefix, so a
@@ -773,13 +873,19 @@ struct KeyTreeNode {
 /// One visible row after flattening the tree according to expansion state.
 struct KeyTreeRow {
     depth: usize,
-    /// Full key path for a leaf/key-bearing row, bare segment for a branch.
+    /// Only this path segment: the ancestor rows already show the prefix, so
+    /// repeating it on every leaf is what made the tree look cluttered.
     label: String,
+    /// Complete Redis key, kept for tooltips and for copying the exact name.
+    full_key: String,
     prefix: String,
     has_children: bool,
     expanded: bool,
     key: Option<KeyEntry>,
     count: usize,
+    /// One entry per ancestor level: true when that ancestor has a later
+    /// sibling, meaning a guide line should continue through this row.
+    guides: Vec<bool>,
 }
 
 /// Group flat keys into a tree by splitting each key on `:`.
@@ -820,22 +926,50 @@ fn finalize_key_tree(nodes: &mut [KeyTreeNode]) {
     nodes.sort_by(|a, b| a.segment.cmp(&b.segment));
 }
 
+/// Every branch prefix, used by the "expand all" toolbar action.
+fn collect_branch_prefixes(nodes: &[KeyTreeNode], out: &mut HashSet<String>) {
+    for n in nodes {
+        if !n.children.is_empty() {
+            out.insert(n.prefix.clone());
+            collect_branch_prefixes(&n.children, out);
+        }
+    }
+}
+
 /// Expand the visible part of the tree into flat rows for `show_rows`.
 /// `force_open` is used while filtering so every matching branch is visible.
-fn flatten_key_tree(nodes: &[KeyTreeNode], depth: usize, expanded: &HashSet<String>, force_open: bool, out: &mut Vec<KeyTreeRow>) {
-    for n in nodes {
+/// `ancestor_guides` tracks which ancestor levels still have later siblings.
+fn flatten_key_tree(
+    nodes: &[KeyTreeNode],
+    depth: usize,
+    expanded: &HashSet<String>,
+    force_open: bool,
+    out: &mut Vec<KeyTreeRow>,
+    ancestor_guides: &[bool],
+) {
+    let last = nodes.len().saturating_sub(1);
+    for (i, n) in nodes.iter().enumerate() {
         let has_children = !n.children.is_empty();
         let open = force_open || expanded.contains(&n.prefix);
-        // Branches show just their segment; leaves carry the complete key.
+        // Every row shows only its own segment. The full key travels with the
+        // row for the tooltip, so nothing is lost — it just stops repeating.
         // An empty segment (from `a::b`) needs a visible placeholder.
-        let label = match &n.key {
-            Some(k) => k.key.clone(),
-            None if n.segment.is_empty() => "(empty)".to_string(),
-            None => n.segment.clone(),
-        };
-        out.push(KeyTreeRow { depth, label, prefix: n.prefix.clone(), has_children, expanded: open, key: n.key.clone(), count: n.count });
+        let label = if n.segment.is_empty() { "(empty)".to_string() } else { n.segment.clone() };
+        out.push(KeyTreeRow {
+            depth,
+            label,
+            full_key: n.prefix.clone(),
+            prefix: n.prefix.clone(),
+            has_children,
+            expanded: open,
+            key: n.key.clone(),
+            count: n.count,
+            guides: ancestor_guides.to_vec(),
+        });
         if has_children && open {
-            flatten_key_tree(&n.children, depth + 1, expanded, force_open, out);
+            let mut child_guides = ancestor_guides.to_vec();
+            child_guides.push(i != last);
+            flatten_key_tree(&n.children, depth + 1, expanded, force_open, out, &child_guides);
         }
     }
 }
@@ -874,25 +1008,27 @@ mod tests {
     }
 
     #[test]
-    fn leaves_show_full_path_and_branches_are_collapsible() {
+    fn leaves_show_only_their_segment_and_branches_are_collapsible() {
         let roots = build_key_tree(&[key("user:1:profile"), key("user:2:profile")]);
         let mut expanded = HashSet::new();
         expanded.insert("user".to_string());
         expanded.insert("user:1".to_string());
 
         let mut rows = Vec::new();
-        flatten_key_tree(&roots, 0, &expanded, false, &mut rows);
-        assert_eq!(labels(&rows), vec!["+ user", "  + 1", "    - user:1:profile", "  + 2"]);
+        flatten_key_tree(&roots, 0, &expanded, false, &mut rows, &[]);
+        assert_eq!(labels(&rows), vec!["+ user", "  + 1", "    - profile", "  + 2"]);
+        // The complete key is still available for the tooltip and copy.
+        assert_eq!(rows[2].full_key, "user:1:profile");
 
         // Collapsing the root hides every descendant.
         expanded.clear();
         rows.clear();
-        flatten_key_tree(&roots, 0, &expanded, false, &mut rows);
+        flatten_key_tree(&roots, 0, &expanded, false, &mut rows, &[]);
         assert_eq!(labels(&rows), vec!["+ user"]);
 
         // Filtering opens all branches so a match is never hidden.
         rows.clear();
-        flatten_key_tree(&roots, 0, &expanded, true, &mut rows);
+        flatten_key_tree(&roots, 0, &expanded, true, &mut rows, &[]);
         assert_eq!(labels(&rows).len(), 5);
     }
 
@@ -902,7 +1038,65 @@ mod tests {
         let mut expanded: HashSet<String> = roots.iter().map(|n| n.prefix.clone()).collect();
         expanded.insert("a:".to_string());
         let mut rows = Vec::new();
-        flatten_key_tree(&roots, 0, &expanded, false, &mut rows);
-        assert_eq!(labels(&rows), vec!["+ a", "  + (empty)", "    - a::b", "- plain"]);
+        flatten_key_tree(&roots, 0, &expanded, false, &mut rows, &[]);
+        assert_eq!(labels(&rows), vec!["+ a", "  + (empty)", "    - b", "- plain"]);
+        assert_eq!(rows[2].full_key, "a::b");
+    }
+
+    #[test]
+    fn guide_lines_track_ancestors_with_later_siblings() {
+        let roots = build_key_tree(&[key("a:1:x"), key("a:2:x"), key("b:y")]);
+        let mut expanded: HashSet<String> = roots.iter().map(|n| n.prefix.clone()).collect();
+        expanded.insert("a:1".to_string());
+        expanded.insert("a:2".to_string());
+        let mut rows = Vec::new();
+        flatten_key_tree(&roots, 0, &expanded, false, &mut rows, &[]);
+        let seen: Vec<_> = rows.iter().map(|r| (r.label.as_str(), r.guides.clone())).collect();
+        // "a" has a later sibling "b", so descendants keep a level-0 guide.
+        assert_eq!(seen[0], ("a", vec![]));
+        assert_eq!(seen[1], ("1", vec![true]));
+        // "1" has a later sibling "2", so its leaf keeps both guides.
+        assert_eq!(seen[2], ("x", vec![true, true]));
+        assert_eq!(seen[4], ("x", vec![true, false]));
+        assert_eq!(seen[6], ("y", vec![false]));
+    }
+
+    #[test]
+    fn hover_text_leads_with_the_type_then_the_full_key() {
+        assert_eq!(key_hover_text("hash", "user:1:profile"), "hash  user:1:profile");
+        assert_eq!(key_hover_text("string", "plain"), "string  plain");
+    }
+
+    #[test]
+    fn chevron_slot_keeps_leaf_icons_in_the_same_column() {
+        fn icon_x(has_children: bool) -> f32 {
+            let mut x = 0.0;
+            egui::__run_test_ui(|ui| {
+                ui.horizontal(|ui| {
+                    ui.style_mut().spacing.button_padding = egui::vec2(0.0, 0.0);
+                    ui.style_mut().spacing.item_spacing = egui::vec2(0.0, 0.0);
+                    ui.add_space(24.0);
+                    let chevron_x = ui.cursor().min.x;
+                    if has_children {
+                        ui.add(egui::Button::new(String::from(ICON_CHEVRON_RIGHT)).small().frame(false));
+                    }
+                    align_icon_column(ui, chevron_x, 11.0);
+                    x = ui.cursor().min.x;
+                });
+            });
+            x
+        }
+        assert_eq!(icon_x(true), icon_x(false));
+    }
+
+    #[test]
+    fn expand_all_collects_every_branch() {
+        let roots = build_key_tree(&[key("user:1:profile"), key("user:2:profile"), key("session:abc")]);
+        let mut prefixes = HashSet::new();
+        collect_branch_prefixes(&roots, &mut prefixes);
+        assert_eq!(
+            prefixes,
+            HashSet::from(["session".to_string(), "user".to_string(), "user:1".to_string(), "user:2".to_string()])
+        );
     }
 }
